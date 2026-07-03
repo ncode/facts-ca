@@ -16,6 +16,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ncode/facts-ca/internal/atomicfile"
 	"github.com/ncode/facts-ca/internal/capi"
 	"github.com/ncode/facts-ca/internal/ppext"
 	"github.com/ncode/facts-ca/pki"
@@ -37,10 +39,18 @@ func ValidName(name string) bool { return capi.ValidCertname(name) }
 // CA is a loaded certificate authority rooted at a cadir.
 type CA struct {
 	dir string
+	log *slog.Logger
 
 	mu  sync.Mutex // guards serial file, inventory, signed/ and requests/ writes
 	key *rsa.PrivateKey
 	crt *x509.Certificate
+
+	// revokedCache is the parsed CRL's serial set, guarded by mu. nil means
+	// "not loaded"; writeCRL invalidates it, and IsRevoked also reloads when the
+	// CRL file changes on disk (revokedStamp), so an offline `revoke` in another
+	// process is honored without a restart.
+	revokedCache map[string]bool
+	revokedStamp string // ca_crl.pem "modtime-size" the cache was built from
 
 	ttl           time.Duration // issued-cert lifetime (ca_ttl)
 	autosignAll   bool          // sign every incoming CSR (insecure; == `autosign = true`)
@@ -56,6 +66,14 @@ type Options struct {
 	AllowAltSAN              bool // honor SANs in agent CSRs; default false matches puppetserver
 	AutosignPolicyExecutable string
 	AutosignPolicyTimeout    time.Duration
+	Logger                   *slog.Logger // optional; nil => no logging
+}
+
+func (o Options) logger() *slog.Logger {
+	if o.Logger != nil {
+		return o.Logger
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 func validateOptions(opts Options) (Options, error) {
@@ -105,11 +123,11 @@ func Init(dir, caName string, bits int, opts Options) (*CA, error) {
 			return nil, err
 		}
 	}
-	key, crt, err := pki.CreateCA(caName, bits, 0)
+	key, crt, err := pki.CreateCA(caName, bits, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	c := &CA{dir: dir, key: key, crt: crt, ttl: opts.TTL, autosignAll: opts.AutosignAll, allowAltSAN: opts.AllowAltSAN, policyExe: opts.AutosignPolicyExecutable, policyTimeout: opts.AutosignPolicyTimeout}
+	c := &CA{dir: dir, log: opts.logger(), key: key, crt: crt, ttl: opts.TTL, autosignAll: opts.AutosignAll, allowAltSAN: opts.AllowAltSAN, policyExe: opts.AutosignPolicyExecutable, policyTimeout: opts.AutosignPolicyTimeout}
 	if c.ttl <= 0 {
 		c.ttl = pki.DefaultCATTL
 	}
@@ -117,19 +135,22 @@ func Init(dir, caName string, bits int, opts Options) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Write every file EXCEPT ca_crt.pem first: ca_crt.pem is the "already
+	// initialized" sentinel Init checks above, so publishing it last means a
+	// crash mid-Init can never wedge the dir into a state Init refuses yet Open
+	// cannot load.
 	writes := []struct {
 		name string
 		data []byte
 		mode os.FileMode
 	}{
-		{"ca_crt.pem", pki.EncodeCert(crt), 0o644},
 		{"ca_key.pem", pki.EncodePrivateKey(key), 0o600},
 		{"ca_pub.pem", pub, 0o644},
 		{"serial", []byte("0002\n"), 0o644}, // CA itself is serial 1
 		{"inventory.txt", nil, 0o644},
 	}
 	for _, w := range writes {
-		if err := os.WriteFile(filepath.Join(dir, w.name), w.data, w.mode); err != nil {
+		if err := atomicfile.WriteFile(filepath.Join(dir, w.name), w.data, w.mode); err != nil {
 			return nil, err
 		}
 	}
@@ -137,8 +158,16 @@ func Init(dir, caName string, bits int, opts Options) (*CA, error) {
 		return nil, err
 	}
 	c.appendInventory(crt)
+	if err := atomicfile.WriteFile(filepath.Join(dir, "ca_crt.pem"), pki.EncodeCert(crt), 0o644); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
+
+// ErrNoCA reports that dir holds no CA yet (ca_crt.pem is absent), so a caller
+// can distinguish "not initialized" from a real config error like a missing key
+// or a permission problem. Only this precise case means "go ahead and Init".
+var ErrNoCA = errors.New("no CA at dir (ca_crt.pem absent)")
 
 // Open loads an existing CA from dir.
 func Open(dir string, opts Options) (*CA, error) {
@@ -147,7 +176,9 @@ func Open(dir string, opts Options) (*CA, error) {
 		return nil, err
 	}
 	crtPEM, err := os.ReadFile(filepath.Join(dir, "ca_crt.pem"))
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNoCA
+	} else if err != nil {
 		return nil, fmt.Errorf("read CA cert: %w", err)
 	}
 	keyPEM, err := os.ReadFile(filepath.Join(dir, "ca_key.pem"))
@@ -162,7 +193,7 @@ func Open(dir string, opts Options) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &CA{dir: dir, key: key, crt: crt, ttl: opts.TTL, autosignAll: opts.AutosignAll, allowAltSAN: opts.AllowAltSAN, policyExe: opts.AutosignPolicyExecutable, policyTimeout: opts.AutosignPolicyTimeout}
+	c := &CA{dir: dir, log: opts.logger(), key: key, crt: crt, ttl: opts.TTL, autosignAll: opts.AutosignAll, allowAltSAN: opts.AllowAltSAN, policyExe: opts.AutosignPolicyExecutable, policyTimeout: opts.AutosignPolicyTimeout}
 	if c.ttl <= 0 {
 		c.ttl = pki.DefaultCATTL
 	}
@@ -240,7 +271,7 @@ func (c *CA) submitCSR(name string, csrPEM []byte, sourceIP string) (signed bool
 		c.mu.Unlock()
 		return false, err
 	}
-	if err := os.WriteFile(reqPath, csrPEM, 0o644); err != nil {
+	if err := atomicfile.WriteFile(reqPath, csrPEM, 0o644); err != nil {
 		c.mu.Unlock()
 		return false, err
 	}
@@ -258,7 +289,13 @@ func (c *CA) submitCSR(name string, csrPEM []byte, sourceIP string) (signed bool
 	}
 	c.mu.Unlock()
 
-	if result := runAutosignPolicy(context.Background(), policyExe, policyTimeout, input); result.outcome != policyApproved {
+	switch result := runAutosignPolicy(context.Background(), policyExe, policyTimeout, input); result.outcome {
+	case policyDenied:
+		c.log.Warn("autosign policy denied CSR", "certname", name, "stderr", result.stderr)
+		return false, nil
+	case policyError:
+		// Fail closed: an unusable policy must not sign. Surface it for operators.
+		c.log.Error("autosign policy error", "certname", name, "stderr", result.stderr, "err", result.err)
 		return false, nil
 	}
 
@@ -365,7 +402,7 @@ func (c *CA) signLocked(name string, opts pki.SignOpts) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.path("signed", name+".pem"), pki.EncodeCert(leaf), 0o644); err != nil {
+	if err := atomicfile.WriteFile(c.path("signed", name+".pem"), pki.EncodeCert(leaf), 0o644); err != nil {
 		return err
 	}
 	c.appendInventory(leaf)
@@ -391,7 +428,10 @@ func (c *CA) Revoke(name string) error {
 	if err != nil {
 		return err
 	}
-	revoked := c.readRevokedLocked()
+	revoked, err := c.readRevokedLocked()
+	if err != nil {
+		return err // never rewrite the CRL from a lost/unreadable revocation list
+	}
 	for _, r := range revoked {
 		if r.Serial.Cmp(crt.SerialNumber) == 0 {
 			return nil // already revoked
@@ -428,7 +468,10 @@ func (c *CA) Statuses() ([]capi.CertStatus, error) {
 			names[strings.TrimSuffix(e.Name(), ".pem")] = struct{}{}
 		}
 	}
-	revoked := c.readRevokedLocked()
+	revoked, err := c.readRevokedLocked()
+	if err != nil {
+		return nil, err // a corrupt CRL must not silently report revoked certs as signed
+	}
 	out := make([]capi.CertStatus, 0, len(names))
 	for n := range names {
 		st, err := c.statusWithRevokedLocked(n, revoked)
@@ -449,7 +492,11 @@ func (c *CA) statusLocked(name string) (capi.CertStatus, error) {
 			return st, err
 		}
 		st.State = capi.StateSigned
-		for _, r := range c.readRevokedLocked() {
+		revoked, err := c.readRevokedLocked()
+		if err != nil {
+			return st, err
+		}
+		for _, r := range revoked {
 			if r.Serial.Cmp(crt.SerialNumber) == 0 {
 				st.State = capi.StateRevoked
 			}
@@ -530,7 +577,7 @@ func (c *CA) nextSerialLocked() (*big.Int, error) {
 		return nil, fmt.Errorf("corrupt serial file %q", strings.TrimSpace(string(b)))
 	}
 	next := new(big.Int).Add(cur, big.NewInt(1))
-	if err := os.WriteFile(c.path("serial"), fmt.Appendf(nil, "%04X\n", next), 0o644); err != nil {
+	if err := atomicfile.WriteFile(c.path("serial"), fmt.Appendf(nil, "%04X\n", next), 0o644); err != nil {
 		return nil, err
 	}
 	return cur, nil
@@ -552,34 +599,102 @@ func (c *CA) appendInventory(crt *x509.Certificate) {
 
 func puppetTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05") + "UTC" }
 
-// readRevokedLocked parses the current CRL back into serial entries so we can
-// append without losing prior revocations.
-func (c *CA) readRevokedLocked() []pki.RevokedEntry {
+// parseCRLLocked reads and parses the current CRL. A missing CRL is (nil, nil)
+// — "no revocations yet". A present-but-unreadable/corrupt CRL is an error, so
+// callers never silently treat a lost revocation list as empty.
+func (c *CA) parseCRLLocked() (*x509.RevocationList, error) {
 	b, err := os.ReadFile(c.path("ca_crl.pem"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	blk, _ := pem.Decode(b)
 	if blk == nil {
-		return nil
+		return nil, fmt.Errorf("corrupt CRL %s: no PEM block", c.path("ca_crl.pem"))
 	}
 	crl, err := x509.ParseRevocationList(blk.Bytes)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("corrupt CRL %s: %w", c.path("ca_crl.pem"), err)
+	}
+	return crl, nil
+}
+
+// readRevokedLocked parses the current CRL back into serial entries so we can
+// append without losing prior revocations. An unreadable, corrupt, or missing
+// CRL is an error, not an empty list: an initialized CA always has a CRL (Init
+// writes it), so a missing one means loss/tampering and must not silently reset
+// revocations. (Init seeds the first CRL via writeCRL, which tolerates absence.)
+func (c *CA) readRevokedLocked() ([]pki.RevokedEntry, error) {
+	crl, err := c.parseCRLLocked()
+	if err != nil {
+		return nil, err
+	}
+	if crl == nil {
+		return nil, fmt.Errorf("CRL %s is missing", c.path("ca_crl.pem"))
 	}
 	out := make([]pki.RevokedEntry, 0, len(crl.RevokedCertificateEntries))
 	for _, e := range crl.RevokedCertificateEntries {
 		out = append(out, pki.RevokedEntry{Serial: e.SerialNumber, When: e.RevocationTime})
 	}
-	return out
+	return out, nil
+}
+
+// IsRevoked reports whether serial is on the current CRL. It caches the parsed
+// serial set (invalidated by writeCRL) so the TLS handshake check is a map
+// lookup, and returns an error on a corrupt CRL so the handshake fails closed.
+func (c *CA) IsRevoked(serial *big.Int) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stamp := c.crlStampLocked()
+	if c.revokedCache == nil || stamp != c.revokedStamp {
+		revoked, err := c.readRevokedLocked()
+		if err != nil {
+			return false, err
+		}
+		c.revokedCache = make(map[string]bool, len(revoked))
+		for _, r := range revoked {
+			c.revokedCache[r.Serial.String()] = true
+		}
+		c.revokedStamp = stamp
+	}
+	return c.revokedCache[serial.String()], nil
+}
+
+// crlStampLocked identifies the current ca_crl.pem by modtime+size so IsRevoked
+// reloads when another process rewrites the CRL (e.g. the offline `revoke` CLI).
+// A stat error yields "", which differs from any real stamp and forces a reload
+// whose readRevokedLocked then surfaces the underlying problem.
+func (c *CA) crlStampLocked() string {
+	fi, err := os.Stat(c.path("ca_crl.pem"))
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d-%d", fi.ModTime().UnixNano(), fi.Size())
 }
 
 func (c *CA) writeCRL(revoked []pki.RevokedEntry) error {
-	crlPEM, err := pki.CreateCRL(c.crt, c.key, revoked, 0)
+	// Strictly increase the CRL number across regenerations (even two in the
+	// same second, or after a clock rollback) by deriving it from the current
+	// CRL rather than from wall-clock time.
+	crl, err := c.parseCRLLocked()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.path("ca_crl.pem"), crlPEM, 0o644)
+	number := big.NewInt(1)
+	if crl != nil && crl.Number != nil { // an imported CRL may lack the CRLNumber ext
+		number.Add(crl.Number, big.NewInt(1))
+	}
+	crlPEM, err := pki.CreateCRL(c.crt, c.key, revoked, number, 0)
+	if err != nil {
+		return err
+	}
+	if err := atomicfile.WriteFile(c.path("ca_crl.pem"), crlPEM, 0o644); err != nil {
+		return err
+	}
+	c.revokedCache = nil // invalidate: revocation takes effect on the next check
+	return nil
 }
 
 // CRL returns the current CRL PEM.
@@ -630,7 +745,13 @@ func (c *CA) ServerTLSCert(names []string) (tls.Certificate, error) {
 			if err != nil {
 				return tls.Certificate{}, err
 			}
-			return tls.Certificate{Certificate: [][]byte{leaf.Raw, c.crt.Raw}, PrivateKey: key, Leaf: leaf}, nil
+			// Reuse only if the persisted leaf still covers every requested name
+			// AND its key matches — a crash between the two atomic writes could
+			// leave a cert and key from different generations, which would fail
+			// TLS later. Either mismatch falls through to a fresh mint.
+			if coversAllNames(leaf, names) && keyMatchesLeaf(key, leaf) {
+				return tls.Certificate{Certificate: [][]byte{leaf.Raw, c.crt.Raw}, PrivateKey: key, Leaf: leaf}, nil
+			}
 		}
 	}
 	key, err := pki.GenerateKey(0)
@@ -653,12 +774,34 @@ func (c *CA) ServerTLSCert(names []string) (tls.Certificate, error) {
 	if err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := os.WriteFile(crtPath, pki.EncodeCert(leaf), 0o644); err != nil {
+	// Write the key before the cert: if a crash interrupts between the two, the
+	// leftover pair is key(new)+cert(old), which the reuse guard rejects (the old
+	// cert fails coversAllNames for the new names, or keyMatchesLeaf catches the
+	// mismatch), forcing a clean re-mint instead of serving a mismatched pair.
+	if err := atomicfile.WriteFile(keyPath, pki.EncodePrivateKey(key), 0o600); err != nil {
 		return tls.Certificate{}, err
 	}
-	if err := os.WriteFile(keyPath, pki.EncodePrivateKey(key), 0o600); err != nil {
+	if err := atomicfile.WriteFile(crtPath, pki.EncodeCert(leaf), 0o644); err != nil {
 		return tls.Certificate{}, err
 	}
 	c.appendInventory(leaf)
 	return tls.Certificate{Certificate: [][]byte{leaf.Raw, c.crt.Raw}, PrivateKey: key, Leaf: leaf}, nil
+}
+
+// coversAllNames reports whether leaf is valid for every requested name (DNS or
+// IP SAN), so a reused server leaf is only served when it still matches.
+func coversAllNames(leaf *x509.Certificate, names []string) bool {
+	for _, n := range names {
+		if leaf.VerifyHostname(n) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// keyMatchesLeaf reports whether key is the private key for leaf's public key,
+// so a mismatched (e.g. crash-torn) cert/key pair on disk is never reused.
+func keyMatchesLeaf(key *rsa.PrivateKey, leaf *x509.Certificate) bool {
+	pub, ok := leaf.PublicKey.(*rsa.PublicKey)
+	return ok && pub.Equal(&key.PublicKey)
 }

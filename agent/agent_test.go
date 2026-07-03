@@ -329,13 +329,13 @@ func TestLoadLocalOnly(t *testing.T) {
 }
 
 func TestValidationFailures(t *testing.T) {
-	caKey, caCrt, err := pki.CreateCA("test-ca", 2048, 0)
+	caKey, caCrt, err := pki.CreateCA("test-ca", 2048, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	key, certPEM := signedLeaf(t, caKey, caCrt, "node1")
 	otherKey, _ := pki.GenerateKey(2048)
-	_, otherCACrt, err := pki.CreateCA("other-ca", 2048, 0)
+	_, otherCACrt, err := pki.CreateCA("other-ca", 2048, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestNewEnrollerValidationAndHTTPHelpers(t *testing.T) {
 	if _, err := e.verifiedClient([]byte("bad pem"), nil); err == nil {
 		t.Fatal("verifiedClient accepted bad CA PEM")
 	}
-	caKey, caCrt, err := pki.CreateCA("test-ca", 2048, 0)
+	caKey, caCrt, err := pki.CreateCA("test-ca", 2048, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

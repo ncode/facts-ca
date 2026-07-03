@@ -4,11 +4,15 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/ncode/facts-ca/pki"
 )
 
 // Identity is a CA-signed mTLS identity: the issued leaf certificate, its key,
@@ -21,23 +25,93 @@ import (
 type Identity struct {
 	certname string
 
-	mu     sync.RWMutex
-	cert   tls.Certificate
-	caPEM  []byte
-	caPool *x509.CertPool
+	mu      sync.RWMutex
+	cert    tls.Certificate
+	caPEM   []byte
+	caCert  *x509.Certificate // pinned CA, for verifying a CRL's signature
+	caPool  *x509.CertPool
+	revoked map[string]bool // serials on the CRL (string form); nil => no CRL, no check
 }
 
-func newIdentity(certname string, leaf *x509.Certificate, key *rsa.PrivateKey, caPEM []byte) (*Identity, error) {
+func newIdentity(certname string, leaf *x509.Certificate, key *rsa.PrivateKey, caPEM, crlPEM []byte) (*Identity, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return nil, errors.New("cannot parse CA PEM")
 	}
+	caCert, err := pki.DecodeCert(caPEM)
+	if err != nil {
+		return nil, err
+	}
+	// A stored CRL is advisory defense-in-depth here (the CA enforces revocation
+	// at its own handshake). Only a CRL genuinely signed by the pinned CA is
+	// honored; a corrupt, unsigned, or wrong-issuer CRL is ignored rather than
+	// (a) breaking a valid identity or (b) letting a forged CRL deny valid peers.
+	revoked, _ := revokedSet(crlPEM, caCert)
 	return &Identity{
 		certname: certname,
 		cert:     tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: key, Leaf: leaf},
 		caPEM:    append([]byte(nil), caPEM...), // own a copy; the caller's slice can't mutate us
+		caCert:   caCert,
 		caPool:   pool,
+		revoked:  revoked,
 	}, nil
+}
+
+// revokedSet parses a CRL PEM into a set of revoked serials (string form),
+// honoring it only if it is signed by caCert. An empty input is (nil, nil): no
+// CRL, no revocation check.
+func revokedSet(crlPEM []byte, caCert *x509.Certificate) (map[string]bool, error) {
+	if len(crlPEM) == 0 {
+		return nil, nil
+	}
+	blk, _ := pem.Decode(crlPEM)
+	if blk == nil {
+		return nil, errors.New("no PEM CRL found")
+	}
+	crl, err := x509.ParseRevocationList(blk.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	// A CRL drives handshake rejection, so it must be provably from the pinned CA
+	// — otherwise a tampered CRL could deny valid peers by listing their serials.
+	if err := crl.CheckSignatureFrom(caCert); err != nil {
+		return nil, fmt.Errorf("CRL is not signed by the pinned CA: %w", err)
+	}
+	set := make(map[string]bool, len(crl.RevokedCertificateEntries))
+	for _, e := range crl.RevokedCertificateEntries {
+		set[e.SerialNumber.String()] = true
+	}
+	return set, nil
+}
+
+// SetCRL updates the CRL this identity uses to reject revoked peers. An empty
+// CRL clears the check. It errors on an unparseable or wrongly-signed CRL
+// (unlike construction, which is lenient) so a caller refreshing it learns of a
+// bad one.
+func (i *Identity) SetCRL(crlPEM []byte) error {
+	set, err := revokedSet(crlPEM, i.caCert)
+	if err != nil {
+		return err
+	}
+	i.mu.Lock()
+	i.revoked = set
+	i.mu.Unlock()
+	return nil
+}
+
+// verifyNotRevoked rejects a handshake whose peer leaf serial is on this
+// identity's CRL. With no CRL (or no peer cert) it is a no-op.
+func (i *Identity) verifyNotRevoked(cs tls.ConnectionState) error {
+	if len(cs.PeerCertificates) == 0 {
+		return nil
+	}
+	i.mu.RLock()
+	revoked := i.revoked[cs.PeerCertificates[0].SerialNumber.String()]
+	i.mu.RUnlock()
+	if revoked {
+		return errors.New("peer certificate is revoked")
+	}
+	return nil
 }
 
 func (i *Identity) current() tls.Certificate {
@@ -79,6 +153,7 @@ func (i *Identity) ClientTLSConfig(serverName string) *tls.Config {
 			c := i.current()
 			return &c, nil
 		},
+		VerifyConnection: i.verifyNotRevoked, // refuse a revoked server
 	}
 }
 
@@ -94,6 +169,7 @@ func (i *Identity) ServerTLSConfig() *tls.Config {
 			c := i.current()
 			return &c, nil
 		},
+		VerifyConnection: i.verifyNotRevoked, // refuse a revoked client
 	}
 }
 

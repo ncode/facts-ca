@@ -79,13 +79,20 @@ func (c *CA) Handler() http.Handler {
 
 // --- agent endpoints ------------------------------------------------------
 
+// internalError logs the detail server-side and returns a generic 500, so a raw
+// error string (which can reveal cadir filesystem paths) never reaches a caller.
+func (c *CA) internalError(w http.ResponseWriter, r *http.Request, err error) {
+	c.log.Error("request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
 func (c *CA) getCert(w http.ResponseWriter, r *http.Request) {
 	pem, err := c.store.GetCert(r.PathValue("name"))
 	if errors.Is(err, castore.ErrNotFound) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 		return
 	}
 	writePEM(w, pem)
@@ -123,7 +130,7 @@ func (c *CA) getCSR(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 		return
 	}
 	writePEM(w, pem)
@@ -134,7 +141,7 @@ func (c *CA) delCSR(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, castore.ErrNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -143,7 +150,7 @@ func (c *CA) delCSR(w http.ResponseWriter, r *http.Request) {
 func (c *CA) getCRL(w http.ResponseWriter, r *http.Request) {
 	pem, err := c.store.CRL()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 		return
 	}
 	writePEM(w, pem)
@@ -152,7 +159,8 @@ func (c *CA) getCRL(w http.ResponseWriter, r *http.Request) {
 // --- admin endpoints ------------------------------------------------------
 
 // admin wraps a handler so only callers presenting a CA-verified client cert
-// reach it (the Puppet CA admin API requires a whitelisted client cert).
+// reach it. NOTE: this authorizes ANY certificate this CA signed, not a
+// whitelisted subset — there is no per-cert allowlist (see README/SECURITY.md).
 func (c *CA) admin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
@@ -169,7 +177,7 @@ func (c *CA) getStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	} else if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, statusFromInternal(st))
@@ -178,7 +186,7 @@ func (c *CA) getStatus(w http.ResponseWriter, r *http.Request) {
 func (c *CA) getStatuses(w http.ResponseWriter, r *http.Request) {
 	list, err := c.Statuses()
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 		return
 	}
 	writeJSON(w, list)
@@ -232,12 +240,18 @@ func (c *CA) putStatus(w http.ResponseWriter, r *http.Request) {
 
 func (c *CA) delStatus(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	_ = c.store.Revoke(name) // best-effort revoke before clean, matching `puppetserver ca clean`
+	// Revoke before clean, matching `puppetserver ca clean`. A real revoke
+	// failure (e.g. a corrupt CRL) must abort the clean, not silently delete the
+	// signed cert while its serial stays off the CRL; only "not found" is ignored.
+	if err := c.store.Revoke(name); err != nil && !errors.Is(err, castore.ErrNotFound) {
+		c.internalError(w, r, err)
+		return
+	}
 	switch err := c.store.Clean(name); {
 	case errors.Is(err, castore.ErrNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
 	case err != nil:
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		c.internalError(w, r, err)
 	default:
 		w.WriteHeader(http.StatusNoContent)
 	}

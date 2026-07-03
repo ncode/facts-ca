@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"flag"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,18 @@ import (
 	"github.com/ncode/facts-ca/internal/capi"
 	"github.com/ncode/facts-ca/pki"
 )
+
+func TestParseServeConfigRejectsBadArgsAndHandlesHelp(t *testing.T) {
+	if _, err := parseServeConfig([]string{"-cadir", t.TempDir(), "leftover"}); err == nil {
+		t.Fatal("unexpected positional arg accepted")
+	}
+	if _, err := parseServeConfig([]string{"-nope"}); err == nil {
+		t.Fatal("unknown flag accepted")
+	}
+	if _, err := parseServeConfig([]string{"-h"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("help = %v, want flag.ErrHelp", err)
+	}
+}
 
 func TestMainVersion(t *testing.T) {
 	old := os.Args

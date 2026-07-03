@@ -6,8 +6,8 @@ import (
 )
 
 func TestValidCertname(t *testing.T) {
-	valid := []string{"host", "host.example.com", "a1.b2-c3_d4", strings.Repeat("a", 255)}
-	invalid := []string{"", "UPPER", ".lead", "trail.", "a..b", "a/b", "../x", strings.Repeat("a", 256)}
+	valid := []string{"host", "host.example.com", "a1.b2-c3_d4", strings.Repeat("a", 251)}
+	invalid := []string{"", "ca", "UPPER", ".lead", "trail.", "a..b", "a/b", "../x", strings.Repeat("a", 252), strings.Repeat("a", 256)}
 
 	for _, name := range valid {
 		if !ValidCertname(name) {

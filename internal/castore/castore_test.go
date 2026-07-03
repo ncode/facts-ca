@@ -103,8 +103,8 @@ func TestSignRevokeFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ca.readRevokedLocked()) != 1 {
-		t.Fatalf("expected 1 revoked entry; CRL=%d bytes", len(crl))
+	if r, err := ca.readRevokedLocked(); err != nil || len(r) != 1 {
+		t.Fatalf("expected 1 revoked entry (err=%v); CRL=%d bytes", err, len(crl))
 	}
 
 	// Serial numbers must be unique and monotonic (CA=1, server skipped, node1>=2).
@@ -363,11 +363,19 @@ func TestStatusesSortAndReportIPSANs(t *testing.T) {
 		t.Fatalf("DNSAltN = %v, want IP SAN", list[0].DNSAltN)
 	}
 
+	// A corrupt CRL must fail loud, not silently report a possibly-revoked cert
+	// as signed.
 	if err := os.WriteFile(filepath.Join(ca.dir, "ca_crl.pem"), []byte("bad crl"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := ca.Status("a-node"); err != nil || st.State != capi.StateSigned {
-		t.Fatalf("Status with corrupt CRL = %+v, %v", st, err)
+	if _, err := ca.Status("a-node"); err == nil {
+		t.Fatal("Status with corrupt CRL = nil error, want failure")
+	}
+	if _, err := ca.Statuses(); err == nil {
+		t.Fatal("Statuses with corrupt CRL = nil error, want failure")
+	}
+	if err := ca.Revoke("a-node"); err == nil {
+		t.Fatal("Revoke with corrupt CRL = nil error, want failure (must not rewrite CRL from empty)")
 	}
 }
 

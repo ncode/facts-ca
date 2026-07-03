@@ -5,8 +5,10 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -25,6 +27,12 @@ func main() {
 		case "sign", "revoke", "list", "clean":
 			adminMain(os.Args[1], os.Args[2:])
 			return
+		default:
+			// A bare word that isn't a known subcommand is a typo, not serve
+			// flags — reject it instead of silently starting the server.
+			if !strings.HasPrefix(os.Args[1], "-") {
+				fatal("unknown subcommand %q (expected: sign, revoke, list, clean, version, or serve flags)", os.Args[1])
+			}
 		}
 	}
 	serveMain()
@@ -44,6 +52,9 @@ func adminMain(action string, args []string) {
 	}
 	switch action {
 	case "list":
+		if fs.NArg() != 0 {
+			fatal("usage: facts-ca-server list (takes no certname)")
+		}
 		list, err := c.Statuses()
 		if err != nil {
 			fatal("list: %v", err)
@@ -52,29 +63,38 @@ func adminMain(action string, args []string) {
 			fmt.Printf("%-40s %-10s %s\n", s.Name, s.State, s.Fingerprint)
 		}
 	case "sign", "revoke", "clean":
-		name := fs.Arg(0)
-		if name == "" {
+		if fs.NArg() != 1 {
 			fatal("usage: facts-ca-server %s <certname>", action)
 		}
+		name := fs.Arg(0)
 		switch action {
 		case "sign":
 			err = c.Sign(name, pki.SignOpts{})
 		case "revoke":
 			err = c.Revoke(name)
 		case "clean":
-			_ = c.Revoke(name)
+			// A real revoke failure must abort the clean, not silently delete the
+			// signed cert while leaving its serial off the CRL; only "not found"
+			// (nothing to revoke) is ignored.
+			if rerr := c.Revoke(name); rerr != nil && !errors.Is(rerr, ca.ErrNotFound) {
+				fatal("clean %s: revoke: %v", name, rerr)
+			}
 			err = c.Clean(name)
 		}
 		if err != nil {
 			fatal("%s %s: %v", action, name, err)
 		}
-		fmt.Printf("%s: %s\n", name, action+"d")
+		verb := map[string]string{"sign": "signed", "revoke": "revoked", "clean": "cleaned"}[action]
+		fmt.Printf("%s: %s\n", name, verb)
 	}
 }
 
 func serveMain() {
 	cfg, err := parseServeConfig(os.Args[1:])
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0) // -h/--help already printed usage; not an error
+		}
 		fatal("%v", err)
 	}
 	opts := cfg.ca
@@ -111,6 +131,9 @@ type serveConfig struct {
 
 func parseServeConfig(args []string) (serveConfig, error) {
 	fs := flag.NewFlagSet("facts-ca-server", flag.ContinueOnError)
+	// Suppress flag's own output so a parse error is printed once (by the caller)
+	// rather than twice; on -h we restore stdout and print usage ourselves.
+	fs.SetOutput(io.Discard)
 	var (
 		cadir         = fs.String("cadir", "./cadir", "CA state directory (puppetserver cadir layout)")
 		listen        = fs.String("listen", ":8140", "HTTPS listen address (Puppet uses 8140)")
@@ -124,7 +147,14 @@ func parseServeConfig(args []string) (serveConfig, error) {
 		altSAN        = fs.Bool("allow-dns-alt-names", false, "honor subjectAltNames in agent CSRs (puppetserver default: off)")
 	)
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(os.Stdout)
+			fs.Usage() // explicit -h/--help: print usage to stdout, exit 0 upstream
+		}
 		return serveConfig{}, err
+	}
+	if fs.NArg() > 0 {
+		return serveConfig{}, fmt.Errorf("unexpected argument %q (serve mode takes flags only)", fs.Arg(0))
 	}
 
 	hostnames := splitComma(*hostname)

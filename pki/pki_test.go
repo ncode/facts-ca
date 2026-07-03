@@ -20,7 +20,7 @@ import (
 // the leaf verifies against the CA, with no other facts-ca package involved
 // (pki-toolkit spec: "Generate a key, CSR, and signed leaf").
 func TestStandaloneChain(t *testing.T) {
-	caKey, caCrt, err := CreateCA("standalone", 2048, 0)
+	caKey, caCrt, err := CreateCA("standalone", 2048, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func TestPEMDecodersRejectBadInputAndAcceptRSAPKCS8(t *testing.T) {
 }
 
 func TestSignCSRClampsLeafTTLAndPreservesAllowedSANs(t *testing.T) {
-	caKey, caCrt, err := CreateCA("short-ca", 2048, 2*time.Hour)
+	caKey, caCrt, err := CreateCA("short-ca", 2048, 2*time.Hour, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +150,51 @@ func TestSignCSRClampsLeafTTLAndPreservesAllowedSANs(t *testing.T) {
 	}
 }
 
+// TestBackdateConfigurableAndSmallByDefault proves the fixed one-hour backdate
+// is replaced by a small default skew that is also configurable, for both issued
+// leaves and the CA certificate.
+func TestBackdateConfigurableAndSmallByDefault(t *testing.T) {
+	caKey, caCrt, err := CreateCA("backdate-ca", 2048, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Default CA backdate is the small allowance, not one hour.
+	if skew := time.Since(caCrt.NotBefore); skew > 30*time.Minute {
+		t.Fatalf("default CA backdate = %s, want the small default (< 30m)", skew)
+	}
+
+	key, err := GenerateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM, err := CreateCSR(key, "leaf.example", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := DecodeCSR(csrPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	def, err := SignCSR(csr, caCrt, caKey, SignOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skew := time.Since(def.NotBefore); skew > 30*time.Minute {
+		t.Fatalf("default leaf backdate = %s, want the small default (< 30m)", skew)
+	}
+
+	got, err := SignCSR(csr, caCrt, caKey, SignOpts{Backdate: 20 * time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skew := time.Since(got.NotBefore); skew < 19*time.Minute || skew > 21*time.Minute {
+		t.Fatalf("configured leaf backdate = %s, want ~20m", skew)
+	}
+}
+
 func TestEncodeDecodeCertAndCRL(t *testing.T) {
-	caKey, caCrt, err := CreateCA("encode-ca", 2048, 0)
+	caKey, caCrt, err := CreateCA("encode-ca", 2048, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +211,7 @@ func TestEncodeDecodeCertAndCRL(t *testing.T) {
 		t.Fatalf("decoded serial = %s, want %s", got.SerialNumber, caCrt.SerialNumber)
 	}
 
-	crlPEM, err := CreateCRL(caCrt, caKey, []RevokedEntry{{Serial: big.NewInt(42), When: time.Unix(123, 0)}}, time.Hour)
+	crlPEM, err := CreateCRL(caCrt, caKey, []RevokedEntry{{Serial: big.NewInt(42), When: time.Unix(123, 0)}}, big.NewInt(1), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

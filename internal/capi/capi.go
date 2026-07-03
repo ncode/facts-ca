@@ -16,11 +16,17 @@ const Base = "/puppet-ca/v1"
 // certnameRE constrains a Puppet-style certname to safe, single-segment names.
 var certnameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$`)
 
+// maxCertnameLen bounds a certname so the on-disk "<name>.pem" filename fits a
+// 255-byte filesystem name component (255 - len(".pem")).
+const maxCertnameLen = 251
+
 // ValidCertname reports whether name is a safe certname: no path separators,
-// no traversal, lowercase Puppet/hostname charset. Used on both the client
-// (ssldir paths) and server (cadir paths).
+// no traversal, lowercase Puppet/hostname charset, and not the reserved name
+// "ca" (which collides with the CA-certificate route and the agent's CA-pin
+// path). Used on both the client (ssldir paths) and server (cadir paths).
 func ValidCertname(name string) bool {
-	return name != "" && len(name) <= 255 && certnameRE.MatchString(name) && !strings.Contains(name, "..")
+	return name != "" && name != "ca" && len(name) <= maxCertnameLen &&
+		certnameRE.MatchString(name) && !strings.Contains(name, "..")
 }
 
 // PEMContentType is what puppetserver returns and the agent sends for

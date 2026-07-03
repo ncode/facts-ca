@@ -12,9 +12,11 @@ package ssldir
 
 import (
 	"crypto/rsa"
+	"errors"
 	"os"
 	"path/filepath"
 
+	"github.com/ncode/facts-ca/internal/atomicfile"
 	"github.com/ncode/facts-ca/pki"
 )
 
@@ -56,8 +58,12 @@ func (s *SSLDir) HasKey() bool  { return exists(s.PrivateKeyPath()) }
 // LoadOrCreateKey returns the agent's private key, generating and persisting one
 // (plus its public key) on first use. The private_keys dir is locked to 0700.
 func (s *SSLDir) LoadOrCreateKey(bits int) (*rsa.PrivateKey, error) {
-	if b, err := os.ReadFile(s.PrivateKeyPath()); err == nil {
+	b, err := os.ReadFile(s.PrivateKeyPath())
+	if err == nil {
 		return pki.DecodePrivateKey(b)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err // a real read error must not silently regenerate the key
 	}
 	if err := s.Ensure(); err != nil {
 		return nil, err
@@ -67,25 +73,25 @@ func (s *SSLDir) LoadOrCreateKey(bits int) (*rsa.PrivateKey, error) {
 		return nil, err
 	}
 	_ = os.Chmod(filepath.Dir(s.PrivateKeyPath()), 0o700)
-	if err := os.WriteFile(s.PrivateKeyPath(), pki.EncodePrivateKey(key), 0o600); err != nil {
+	if err := atomicfile.WriteFile(s.PrivateKeyPath(), pki.EncodePrivateKey(key), 0o600); err != nil {
 		return nil, err
 	}
 	pub, err := pki.EncodePublicKey(key)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(s.PublicKeyPath(), pub, 0o644); err != nil {
+	if err := atomicfile.WriteFile(s.PublicKeyPath(), pub, 0o644); err != nil {
 		return nil, err
 	}
 	return key, nil
 }
 
-// WriteCSR / WriteCert / WriteCACert / WriteCRL persist PEM payloads.
-func (s *SSLDir) WriteCSR(pem []byte) error  { return os.WriteFile(s.CSRPath(), pem, 0o644) }
-func (s *SSLDir) WriteCert(pem []byte) error { return os.WriteFile(s.CertPath(), pem, 0o644) }
+// WriteCSR / WriteCert / WriteCACert / WriteCRL persist PEM payloads durably.
+func (s *SSLDir) WriteCSR(pem []byte) error  { return atomicfile.WriteFile(s.CSRPath(), pem, 0o644) }
+func (s *SSLDir) WriteCert(pem []byte) error { return atomicfile.WriteFile(s.CertPath(), pem, 0o644) }
 func (s *SSLDir) WriteCACert(pem []byte) error {
-	return os.WriteFile(s.CACertPath(), pem, 0o644)
+	return atomicfile.WriteFile(s.CACertPath(), pem, 0o644)
 }
-func (s *SSLDir) WriteCRL(pem []byte) error { return os.WriteFile(s.CRLPath(), pem, 0o644) }
+func (s *SSLDir) WriteCRL(pem []byte) error { return atomicfile.WriteFile(s.CRLPath(), pem, 0o644) }
 
 func (s *SSLDir) ReadCACert() ([]byte, error) { return os.ReadFile(s.CACertPath()) }

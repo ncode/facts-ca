@@ -19,6 +19,10 @@ import (
 const (
 	defaultAutosignPolicyTimeout = 5 * time.Second
 	maxAutosignPolicyStderr      = 4 << 10
+	// policyKillGrace bounds how long cmd.Run may block AFTER the timeout fires
+	// while a lingering descendant holds the output pipes, before they are force-
+	// closed. Fixed (not the full timeout) so worst case stays near the timeout.
+	policyKillGrace = 2 * time.Second
 )
 
 var oidSubjectAltName = asn1.ObjectIdentifier{2, 5, 29, 17}
@@ -120,10 +124,19 @@ func runAutosignPolicy(ctx context.Context, executable string, timeout time.Dura
 	cmd.Stdout = io.Discard
 	var stderr cappedBuffer
 	cmd.Stderr = &stderr
+	// Bound cmd.Run even when the policy leaves a descendant holding the stdout/
+	// stderr pipe fds: after the context deadline, WaitDelay force-closes the
+	// pipes and kills the process rather than blocking on the copy goroutines.
+	cmd.WaitDelay = policyKillGrace
 
 	err = cmd.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return policyResult{outcome: policyError, stderr: stderr.String(), err: fmt.Errorf("autosign policy timed out after %s", timeout)}
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The process exited but a descendant kept the output pipes open past the
+		// deadline; treat as a fail-closed policy error.
+		return policyResult{outcome: policyError, stderr: stderr.String(), err: fmt.Errorf("autosign policy left an output stream open past its %s deadline", timeout)}
 	}
 	if err == nil {
 		return policyResult{outcome: policyApproved, stderr: stderr.String()}

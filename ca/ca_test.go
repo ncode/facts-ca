@@ -2,6 +2,7 @@ package ca
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -12,10 +13,110 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ncode/facts-ca/internal/capi"
 	"github.com/ncode/facts-ca/pki"
 )
+
+// TestServerRejectsRevokedClientAtHandshake proves revocation is enforced at the
+// TLS handshake: a client whose certificate is revoked is refused by a listener
+// built from ServerTLSConfig(), while a non-revoked client still connects.
+func TestServerRejectsRevokedClientAtHandshake(t *testing.T) {
+	c := newTestCA(t, Options{Hostnames: []string{"127.0.0.1"}})
+
+	clientCert := func(name string) (tls.Certificate, *x509.Certificate) {
+		key, err := pki.GenerateKey(2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csr, err := pki.CreateCSR(key, name, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := submit(t, c, name, csr); code != http.StatusOK {
+			t.Fatalf("submit %s: %d", name, code)
+		}
+		if err := c.store.Sign(name, pki.SignOpts{}); err != nil {
+			t.Fatal(err)
+		}
+		certPEM, err := c.store.GetCert(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := pki.DecodeCert(certPEM)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: key, Leaf: leaf}, leaf
+	}
+
+	good, _ := clientCert("good")
+	bad, _ := clientCert("bad")
+	caPEM := c.CACertPEM()
+
+	if err := caHandshake(t, c, good, caPEM); err != nil {
+		t.Fatalf("non-revoked client rejected: %v", err)
+	}
+	if err := caHandshake(t, c, bad, caPEM); err != nil {
+		t.Fatalf("pre-revocation, client must connect: %v", err)
+	}
+	if err := c.Revoke("bad"); err != nil {
+		t.Fatal(err)
+	}
+	if err := caHandshake(t, c, bad, caPEM); err == nil {
+		t.Fatal("revoked client was accepted at the handshake")
+	}
+	if err := caHandshake(t, c, good, caPEM); err != nil {
+		t.Fatalf("revoking one client must not affect another: %v", err)
+	}
+}
+
+// caHandshake dials a one-shot listener built from c.ServerTLSConfig(),
+// presenting clientCert; a non-nil result means the connection was refused. The
+// server writes a byte on success so a TLS 1.3 client-auth rejection (visible
+// only on read) is observed.
+func caHandshake(t *testing.T, c *CA, clientCert tls.Certificate, caPEM []byte) error {
+	t.Helper()
+	cfg, err := c.ServerTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		tc := conn.(*tls.Conn)
+		if err := tc.HandshakeContext(context.Background()); err != nil {
+			return
+		}
+		_, _ = tc.Write([]byte("k"))
+	}()
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		Certificates: []tls.Certificate{clientCert},
+		RootCAs:      pool,
+		ServerName:   "127.0.0.1",
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err != nil {
+		return err
+	}
+	return nil
+}
 
 func newTestCA(t testing.TB, o Options) *CA {
 	t.Helper()
