@@ -16,9 +16,10 @@ func BenchmarkParseCommon(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		opts, pos := parseCommon(args)
-		if opts["server"] == "" || len(pos) != 1 {
-			b.Fatalf("opts=%v pos=%v", opts, pos)
+		opts, pos, err := parseCommon(args, flagSet(append(commonFlags,
+			"waitforcert", "onetime", "dns-alt-names", "keylength", "ext", "csr-attributes")...))
+		if err != nil || opts["server"] == "" || len(pos) != 1 {
+			b.Fatalf("opts=%v pos=%v err=%v", opts, pos, err)
 		}
 	}
 }
@@ -79,7 +80,7 @@ func BenchmarkSmallUtils(b *testing.B) {
 	b.Run("atoi-or", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if atoiOr("4096", 2048) != 4096 {
+			if v, err := atoiOr("4096", 2048); v != 4096 || err != nil {
 				b.Fatal("bad int")
 			}
 		}
@@ -87,7 +88,7 @@ func BenchmarkSmallUtils(b *testing.B) {
 	b.Run("duration-or", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if durationOr("30s", time.Second) != 30*time.Second {
+			if v, err := durationOr("30s", time.Second); v != 30*time.Second || err != nil {
 				b.Fatal("bad duration")
 			}
 		}

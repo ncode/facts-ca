@@ -32,6 +32,25 @@ const DefaultKeyBits = 4096
 // DefaultCATTL matches Puppet's default `ca_ttl` (5 years) for issued certs.
 const DefaultCATTL = 5 * 365 * 24 * time.Hour
 
+// DefaultBackdate is the small NotBefore skew applied to issued certificates so
+// a modest clock difference between the CA and a relying party doesn't reject a
+// freshly minted cert. It replaces the old fixed one-hour backdate.
+const DefaultBackdate = 5 * time.Minute
+
+// backdateOr clamps a configured backdate to a sane range: <=0 uses the small
+// default; anything longer than an hour is capped so a caller can't mint a cert
+// that is valid far in the past.
+func backdateOr(d time.Duration) time.Duration {
+	switch {
+	case d <= 0:
+		return DefaultBackdate
+	case d > time.Hour:
+		return time.Hour
+	default:
+		return d
+	}
+}
+
 // GenerateKey returns a fresh RSA key. bits<=0 uses DefaultKeyBits.
 func GenerateKey(bits int) (*rsa.PrivateKey, error) {
 	if bits <= 0 {
@@ -81,7 +100,8 @@ func CAName(name string) pkix.Name { return pkix.Name{CommonName: "Puppet CA: " 
 
 // CreateCA self-signs a CA certificate + key. ttl<=0 defaults to 10 years
 // (a CA outliving the 5y leaf default avoids the classic Puppet CA-expiry trap).
-func CreateCA(name string, bits int, ttl time.Duration) (*rsa.PrivateKey, *x509.Certificate, error) {
+// backdate is the NotBefore clock-skew allowance; <=0 uses DefaultBackdate.
+func CreateCA(name string, bits int, ttl, backdate time.Duration) (*rsa.PrivateKey, *x509.Certificate, error) {
 	if ttl <= 0 {
 		ttl = 10 * 365 * 24 * time.Hour
 	}
@@ -93,7 +113,7 @@ func CreateCA(name string, bits int, ttl time.Duration) (*rsa.PrivateKey, *x509.
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               CAName(name),
-		NotBefore:             now.Add(-time.Hour),
+		NotBefore:             now.Add(-backdateOr(backdate)),
 		NotAfter:              now.Add(ttl),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
@@ -117,6 +137,7 @@ func CreateCA(name string, bits int, ttl time.Duration) (*rsa.PrivateKey, *x509.
 type SignOpts struct {
 	Serial          *big.Int
 	TTL             time.Duration    // <=0 => DefaultCATTL
+	Backdate        time.Duration    // NotBefore skew; <=0 => DefaultBackdate, capped at 1h
 	DNSAltNames     []string         // extra SANs to honor from the CSR/request
 	AllowAltSAN     bool             // honor SANs present in the CSR
 	ExtraExtensions []pkix.Extension // Puppet trusted-fact extensions to embed
@@ -149,7 +170,7 @@ func SignCSR(csr *x509.CertificateRequest, caCrt *x509.Certificate, caKey *rsa.P
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: csr.Subject.CommonName},
-		NotBefore:             now.Add(-time.Hour),
+		NotBefore:             now.Add(-backdateOr(opts.Backdate)),
 		NotAfter:              notAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
@@ -203,8 +224,10 @@ type RevokedEntry struct {
 	When   time.Time
 }
 
-// CreateCRL builds a PEM CRL signed by the CA, valid for the given window.
-func CreateCRL(caCrt *x509.Certificate, caKey *rsa.PrivateKey, revoked []RevokedEntry, validFor time.Duration) ([]byte, error) {
+// CreateCRL builds a PEM CRL signed by the CA, valid for the given window. number
+// is the CRL number a relying party uses to order CRLs; it must strictly increase
+// across regenerations. A nil number falls back to now.Unix() (non-monotonic).
+func CreateCRL(caCrt *x509.Certificate, caKey *rsa.PrivateKey, revoked []RevokedEntry, number *big.Int, validFor time.Duration) ([]byte, error) {
 	if validFor <= 0 {
 		validFor = 24 * time.Hour
 	}
@@ -213,9 +236,12 @@ func CreateCRL(caCrt *x509.Certificate, caKey *rsa.PrivateKey, revoked []Revoked
 		list = append(list, x509.RevocationListEntry{SerialNumber: r.Serial, RevocationTime: r.When})
 	}
 	now := time.Now()
+	if number == nil {
+		number = big.NewInt(now.Unix())
+	}
 	tmpl := &x509.RevocationList{
-		Number:                    big.NewInt(now.Unix()),
-		ThisUpdate:                now.Add(-time.Hour),
+		Number:                    number,
+		ThisUpdate:                now.Add(-DefaultBackdate),
 		NextUpdate:                now.Add(validFor),
 		RevokedCertificateEntries: list,
 	}

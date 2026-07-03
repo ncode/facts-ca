@@ -1,0 +1,81 @@
+## MODIFIED Requirements
+
+### Requirement: Explicit CA trust
+
+`Enroll` SHALL NOT trust an unverified CA silently. Trust SHALL be established
+either by a pin (`Config.CACert` PEM or `Config.CAFingerprint`) or by an explicit
+`Config.TrustOnFirstUse` opt-in. The pin/fingerprint SHALL identify the first
+certificate of the response, and the trusted material SHALL be that certificate
+together with a valid issuer chain — each certificate signed by the next, so a
+real CA bundle (e.g. puppetserver's issuing+root pair) is preserved. A
+certificate that is not part of that chain SHALL cause the whole response to be
+rejected (fail closed), never widening the trust pool.
+
+#### Scenario: Pinned CA fingerprint mismatch is rejected
+
+- **WHEN** `Config.CAFingerprint` is set and the fetched CA certificate's
+  fingerprint does not match
+- **THEN** `Enroll` returns an error and performs no enrollment
+
+#### Scenario: No pin and no TOFU is an error
+
+- **WHEN** neither a CA pin nor `TrustOnFirstUse` is provided
+- **THEN** `Enroll` returns an error without contacting the CA insecurely
+
+#### Scenario: Trust-on-first-use is opt-in
+
+- **WHEN** `Config.TrustOnFirstUse` is true and no pin is given
+- **THEN** `Enroll` fetches the CA certificate on first contact and adopts it
+
+#### Scenario: An unrelated appended certificate is rejected
+
+- **WHEN** `Config.CAFingerprint` is set and the fetched CA response contains the
+  fingerprinted certificate followed by an additional attacker-supplied
+  certificate that did not sign it
+- **THEN** enrollment fails and no certificate from that response is trusted or
+  persisted (the appended certificate cannot widen the trust pool)
+
+#### Scenario: A legitimate issuer chain is preserved
+
+- **WHEN** the fetched CA response is a real CA bundle whose first certificate is
+  signed by the next (e.g. an issuing CA followed by its self-signed root)
+- **THEN** the whole bundle is trusted and persisted, so a certificate issued by
+  the issuing CA validates up to the root
+
+## ADDED Requirements
+
+### Requirement: Identity transport can reject revoked peers
+
+`*Identity`'s `ClientTLSConfig` and `ServerTLSConfig` SHALL reject a presented
+peer certificate whose serial appears on the identity's known certificate
+revocation list. When no CRL is available to the identity, the transport SHALL
+behave as it does today (pinned-CA chain verification only).
+
+#### Scenario: A revoked peer is refused
+
+- **WHEN** an identity holds a CRL listing a peer certificate's serial and that
+  peer connects over a transport built from the identity's TLS config
+- **THEN** the handshake is rejected
+
+#### Scenario: No CRL preserves current behavior
+
+- **WHEN** an identity has no CRL and a validly CA-signed peer connects
+- **THEN** the handshake succeeds as before
+
+### Requirement: Agent store preserves an existing key and writes durably
+
+The agent ssldir SHALL regenerate the private key only when it is absent, not on
+a transient read failure, and SHALL write the private key, public key,
+certificate, CA certificate, CRL, and CSR durably so an interrupted write cannot
+leave a corrupt file in place of a good one.
+
+#### Scenario: A read error does not destroy an existing key
+
+- **WHEN** the stored private key exists but a read of it fails for a reason other
+  than "not found"
+- **THEN** enrollment returns the error and does not generate or overwrite the key
+
+#### Scenario: Interrupted write leaves the prior file intact
+
+- **WHEN** a store write is interrupted before it completes
+- **THEN** the previously stored file is left unchanged rather than truncated

@@ -49,8 +49,11 @@ type CA struct {
 }
 
 func (o Options) storeOpts() castore.Options {
-	return castore.Options{TTL: o.TTL, AutosignAll: o.AutosignAll, AllowAltSAN: o.AllowAltSAN, AutosignPolicyExecutable: o.AutosignPolicyExecutable, AutosignPolicyTimeout: o.AutosignPolicyTimeout}
+	return castore.Options{TTL: o.TTL, AutosignAll: o.AutosignAll, AllowAltSAN: o.AllowAltSAN, AutosignPolicyExecutable: o.AutosignPolicyExecutable, AutosignPolicyTimeout: o.AutosignPolicyTimeout, Logger: o.logger()}
 }
+
+// ErrNotFound is returned by admin operations for an unknown certname.
+var ErrNotFound = castore.ErrNotFound
 
 func (o Options) logger() *slog.Logger {
 	if o.Logger != nil {
@@ -100,11 +103,13 @@ func Open(o Options) (*CA, error) {
 	return &CA{store: store, hostnames: o.hostnames(), log: o.logger()}, nil
 }
 
-// IsNotExist reports whether err from Open means there is no CA at the dir yet,
-// so a caller can decide whether to Init. It papers over the platform-specific
-// "no such file" wording the same way the server binary used to.
+// IsNotExist reports whether err from Open means there is no CA at the dir yet
+// (specifically: ca_crt.pem is absent), so a caller can decide whether to Init.
+// A different failure — a missing key, a permission error, a corrupt cert — is
+// deliberately NOT treated as "no CA", so it is surfaced instead of triggering a
+// re-init over a real problem.
 func IsNotExist(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || (err != nil && strings.Contains(err.Error(), "no such file"))
+	return errors.Is(err, castore.ErrNoCA)
 }
 
 // CACertPEM returns the CA certificate as PEM (what agents pin).
@@ -171,6 +176,22 @@ func (c *CA) ServerTLSConfig() (*tls.Config, error) {
 		ClientCAs:    pool,
 		ClientAuth:   tls.VerifyClientCertIfGiven,
 		MinVersion:   tls.VersionTLS12,
+		// Enforce revocation at the handshake: a client that presents a revoked
+		// certificate is refused on every route (a bootstrapping agent presents
+		// none and is unaffected). A corrupt CRL fails the handshake closed.
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return nil
+			}
+			revoked, err := c.store.IsRevoked(cs.PeerCertificates[0].SerialNumber)
+			if err != nil {
+				return fmt.Errorf("revocation check: %w", err)
+			}
+			if revoked {
+				return errors.New("client certificate is revoked")
+			}
+			return nil
+		},
 	}, nil
 }
 
@@ -185,6 +206,9 @@ func (c *CA) ListenAndServe(addr string) error {
 		Handler:           c.Handler(),
 		TLSConfig:         cfg,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	return srv.ListenAndServeTLS("", "")
 }

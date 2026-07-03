@@ -22,6 +22,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -196,6 +197,10 @@ func (e *enroller) loadFromDisk() (id *Identity, ok bool, err error) {
 	if len(caPEM) == 0 || !e.ssl.HasCert() || !e.ssl.HasKey() {
 		return nil, false, nil
 	}
+	caPEM, err = validateCABundle(caPEM) // reject an unrelated appended CA
+	if err != nil {
+		return nil, false, err
+	}
 	if err := validatePinnedCA(caPEM, e.cfg); err != nil {
 		return nil, false, err // stored CA contradicts an explicit pin
 	}
@@ -224,7 +229,7 @@ func (e *enroller) loadFromDisk() (id *Identity, ok bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	id, err = newIdentity(e.certname, leaf, key, caPEM)
+	id, err = newIdentity(e.certname, leaf, key, caPEM, e.storedCRL())
 	if err != nil {
 		return nil, false, err
 	}
@@ -246,7 +251,7 @@ func (e *enroller) adopt(certPEM, caPEM []byte, key *rsa.PrivateKey) (*Identity,
 	if err != nil {
 		return nil, err
 	}
-	return newIdentity(e.certname, leaf, key, caPEM)
+	return newIdentity(e.certname, leaf, key, caPEM, e.storedCRL())
 }
 
 // obtainCA returns the CA PEM to trust: a disk-pinned copy, a configured pin,
@@ -254,10 +259,14 @@ func (e *enroller) adopt(certPEM, caPEM []byte, key *rsa.PrivateKey) (*Identity,
 func (e *enroller) obtainCA(ctx context.Context) ([]byte, error) {
 	if e.ssl != nil {
 		if b, err := e.ssl.ReadCACert(); err == nil && len(b) > 0 {
-			if err := validatePinnedCA(b, e.cfg); err != nil {
+			validated, err := validateCABundle(b) // reject an unrelated appended CA
+			if err != nil {
+				return nil, err
+			}
+			if err := validatePinnedCA(validated, e.cfg); err != nil {
 				return nil, err // a stored CA must still satisfy an explicit pin
 			}
-			return b, nil // already pinned on a previous run
+			return validated, nil // already pinned on a previous run
 		}
 	}
 	var caPEM []byte
@@ -272,7 +281,12 @@ func (e *enroller) obtainCA(ctx context.Context) ([]byte, error) {
 				return nil, fmt.Errorf("configured CACert does not match CAFingerprint: CACert is %s", got)
 			}
 		}
-		caPEM = e.cfg.CACert
+		// The fingerprint pins the first certificate; validate that the rest of
+		// the bundle (if any) forms its issuer chain so an unrelated appended CA
+		// is rejected rather than silently trusted.
+		if caPEM, err = validateCABundle(e.cfg.CACert); err != nil {
+			return nil, err
+		}
 	case e.cfg.CAFingerprint != "" || e.cfg.TrustOnFirstUse:
 		body, err := e.tofuFetchCA(ctx)
 		if err != nil {
@@ -288,7 +302,13 @@ func (e *enroller) obtainCA(ctx context.Context) ([]byte, error) {
 				return nil, fmt.Errorf("CA fingerprint mismatch: server presented %s", got)
 			}
 		}
-		caPEM = body
+		// The fingerprint/TOFU adoption pins the first certificate; validate that
+		// any further certificates in the response form its issuer chain (a real
+		// CA bundle) so a second, unrelated attacker-appended CA fails closed
+		// instead of riding along into the trust pool.
+		if caPEM, err = validateCABundle(body); err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("no CA trust configured: set CACert, CAFingerprint, or TrustOnFirstUse")
 	}
@@ -297,6 +317,39 @@ func (e *enroller) obtainCA(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		e.log.Info("pinned CA certificate", "path", e.ssl.CACertPath())
+	}
+	return caPEM, nil
+}
+
+// validateCABundle checks that caPEM is a single issuer-ordered certificate
+// chain — each certificate signed by the next — and returns it unchanged when
+// valid. A legitimate CA bundle (e.g. puppetserver's issuing+root pair) is
+// preserved, while an unrelated attacker-appended certificate (which cannot have
+// signed the one before it) makes the whole response fail closed rather than
+// widening the trust pool.
+func validateCABundle(caPEM []byte) ([]byte, error) {
+	var certs []*x509.Certificate
+	for rest := caPEM; ; {
+		var blk *pem.Block
+		if blk, rest = pem.Decode(rest); blk == nil {
+			break
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		crt, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("CA bundle contains an invalid certificate: %w", err)
+		}
+		certs = append(certs, crt)
+	}
+	if len(certs) == 0 {
+		return nil, errors.New("no CA certificate found")
+	}
+	for i := 0; i < len(certs)-1; i++ {
+		if err := certs[i].CheckSignatureFrom(certs[i+1]); err != nil {
+			return nil, fmt.Errorf("CA bundle is not a single chain (certificate %d is not signed by the next): %w", i, err)
+		}
 	}
 	return caPEM, nil
 }
@@ -356,6 +409,17 @@ func (e *enroller) loadOrCreateKey(bits int) (*rsa.PrivateKey, error) {
 		return e.ssl.LoadOrCreateKey(bits)
 	}
 	return pki.GenerateKey(bits)
+}
+
+// storedCRL returns the ssldir's CRL PEM if one is present, else nil. It lets an
+// Identity reject revoked peers when the agent has fetched a CRL, and preserves
+// today's behavior (no revocation check) when it hasn't or is ephemeral.
+func (e *enroller) storedCRL() []byte {
+	if e.ssl == nil {
+		return nil
+	}
+	b, _ := os.ReadFile(e.ssl.CRLPath())
+	return b
 }
 
 // verifiedClient trusts caPEM and verifies the server hostname; an optional

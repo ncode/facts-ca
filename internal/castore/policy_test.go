@@ -1,6 +1,7 @@
 package castore
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -8,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -103,6 +106,51 @@ func TestRunAutosignPolicy(t *testing.T) {
 			}
 			if (got.err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", got.err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestRunAutosignPolicyBoundsLingeringChild proves cmd.WaitDelay keeps a policy
+// evaluation from outliving its timeout when a descendant keeps the output pipes
+// open. Without WaitDelay this blocks ~10s (until the linger child exits);
+// with it, it returns near the timeout and fails closed.
+func TestRunAutosignPolicyBoundsLingeringChild(t *testing.T) {
+	exe := policyExecutable(t, "spawn-and-linger")
+	start := time.Now()
+	got := runAutosignPolicy(context.Background(), exe, 200*time.Millisecond, policyInput{Version: 1, Certname: "node"})
+	elapsed := time.Since(start)
+	if got.outcome != policyError {
+		t.Fatalf("outcome = %v, want policyError (fail closed)", got.outcome)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("policy took %s to return; WaitDelay is not bounding the lingering child", elapsed)
+	}
+}
+
+// TestSubmitCSRPolicyLogsOutcome proves policy denials and errors are logged for
+// operators with the certname and captured stderr (ADR 0010).
+func TestSubmitCSRPolicyLogsOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		mode, want string
+	}{
+		{"deny", "denied"},
+		{"exit2", "error"},
+	} {
+		t.Run(tt.mode, func(t *testing.T) {
+			var buf bytes.Buffer
+			ca := mustInit(t, Options{
+				AutosignAll:              true,
+				AutosignPolicyExecutable: policyExecutable(t, tt.mode),
+				AutosignPolicyTimeout:    5 * time.Second,
+				Logger:                   slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})),
+			})
+			if _, err := ca.SubmitCSR(tt.mode, csrFor(t, tt.mode)); err != nil {
+				t.Fatal(err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, tt.want) || !strings.Contains(out, "certname="+tt.mode) {
+				t.Fatalf("log = %q, want it to mention %q and the certname", out, tt.want)
 			}
 		})
 	}
@@ -313,6 +361,20 @@ func runPolicyTestHelper(mode string) {
 		os.Exit(2)
 	case "sleep":
 		time.Sleep(time.Minute)
+		os.Exit(0)
+	case "spawn-and-linger":
+		// Spawn a child that inherits our stdout/stderr (the policy's output
+		// pipes) and lingers, then exit 0. The child keeps the pipes open, so a
+		// naive cmd.Run() would block on its copy goroutines long past the
+		// timeout — cmd.WaitDelay must bound it.
+		child := exec.Command(os.Args[0])
+		child.Env = append(os.Environ(), "FACTS_CA_POLICY_TEST_HELPER=linger")
+		child.Stdout = os.Stdout // inherit the pipe write end
+		child.Stderr = os.Stderr
+		_ = child.Start()
+		os.Exit(0)
+	case "linger":
+		time.Sleep(10 * time.Second) // outlives the test; orphaned if WaitDelay works
 		os.Exit(0)
 	case "deny-then-approve":
 		path := os.Getenv("FACTS_CA_POLICY_COUNT_FILE")

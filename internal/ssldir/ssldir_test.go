@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+// TestLoadOrCreateKeyReadErrorDoesNotRegenerate proves a read failure other than
+// "not found" surfaces an error instead of silently generating a new key over an
+// existing (but unreadable) one.
+func TestLoadOrCreateKeyReadErrorDoesNotRegenerate(t *testing.T) {
+	dir := t.TempDir()
+	ssl := New(dir, "node1")
+	if err := ssl.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	// Make the private key path a directory: os.ReadFile returns a non-NotExist
+	// error, which must not trigger regeneration.
+	if err := os.MkdirAll(ssl.PrivateKeyPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ssl.LoadOrCreateKey(2048); err == nil {
+		t.Fatal("LoadOrCreateKey regenerated the key on a non-NotExist read error")
+	}
+}
+
 func TestLoadOrCreateKeyCreatesLayoutAndReusesKey(t *testing.T) {
 	dir := t.TempDir()
 	ssl := New(dir, "node1")

@@ -51,7 +51,7 @@ func BenchmarkCreateCSR(b *testing.B) {
 }
 
 func BenchmarkSignCSR(b *testing.B) {
-	caKey, caCrt, err := CreateCA("bench-ca", 2048, 0)
+	caKey, caCrt, err := CreateCA("bench-ca", 2048, 0, 0)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func BenchmarkSignCSR(b *testing.B) {
 }
 
 func BenchmarkCreateCRL(b *testing.B) {
-	caKey, caCrt, err := CreateCA("bench-ca", 2048, 0)
+	caKey, caCrt, err := CreateCA("bench-ca", 2048, 0, 0)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func BenchmarkCreateCRL(b *testing.B) {
 		b.Run(fmt.Sprintf("revoked=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				crl, err := CreateCRL(caCrt, caKey, revoked, 0)
+				crl, err := CreateCRL(caCrt, caKey, revoked, big.NewInt(1), 0)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -106,7 +106,7 @@ func BenchmarkCreateCRL(b *testing.B) {
 }
 
 func BenchmarkPEM(b *testing.B) {
-	caKey, caCrt, err := CreateCA("bench-ca", 2048, 0)
+	caKey, caCrt, err := CreateCA("bench-ca", 2048, 0, 0)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func BenchmarkPEM(b *testing.B) {
 }
 
 func BenchmarkFingerprints(b *testing.B) {
-	_, caCrt, err := CreateCA("bench-ca", 2048, 0)
+	_, caCrt, err := CreateCA("bench-ca", 2048, 0, 0)
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -143,16 +143,26 @@ func discoverCertname(dir string) string {
 // --- bootstrap ------------------------------------------------------------
 
 func cmdBootstrap(args []string) error {
-	opts, _ := parseCommon(args)
+	opts, _, err := parseCommon(args, flagSet(append(commonFlags,
+		"waitforcert", "onetime", "dns-alt-names", "keylength", "ext", "csr-attributes")...))
+	if err != nil {
+		return err
+	}
 	c, err := resolveCommon(opts)
 	if err != nil {
 		return err
 	}
-	keylen := atoiOr(opts["keylength"], pki.DefaultKeyBits)
+	keylen, err := atoiOr(opts["keylength"], pki.DefaultKeyBits)
+	if err != nil {
+		return err
+	}
 	if keylen < 2048 || keylen > 8192 {
 		return fmt.Errorf("--keylength must be between 2048 and 8192 (got %d)", keylen)
 	}
-	wait := durationOr(opts["waitforcert"], 2*time.Minute)
+	wait, err := durationOr(opts["waitforcert"], 2*time.Minute)
+	if err != nil {
+		return err
+	}
 	if opts["onetime"] == "true" {
 		wait = 0
 	}
@@ -259,7 +269,10 @@ func joinKeys(m map[string]string) string {
 // --- mtls demo ------------------------------------------------------------
 
 func cmdMTLS(args []string) error {
-	opts, _ := parseCommon(args)
+	opts, _, err := parseCommon(args, flagSet(append(commonFlags, "url")...))
+	if err != nil {
+		return err
+	}
 	c, err := resolveCommon(opts)
 	if err != nil {
 		return err
@@ -278,7 +291,8 @@ func cmdMTLS(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("HTTP %d from %s using client cert CN=%s\n", code, target, id.Certname())
+	// Diagnostics go to stderr so stdout carries only the response body (pipeable).
+	fmt.Fprintf(os.Stderr, "HTTP %d from %s using client cert CN=%s\n", code, target, id.Certname())
 	_, _ = os.Stdout.Write(body)
 	if len(body) > 0 && body[len(body)-1] != '\n' {
 		fmt.Println()
@@ -289,7 +303,10 @@ func cmdMTLS(args []string) error {
 // --- ca admin client ------------------------------------------------------
 
 func cmdCA(args []string) error {
-	opts, pos := parseCommon(args)
+	opts, pos, err := parseCommon(args, flagSet(commonFlags...))
+	if err != nil {
+		return err
+	}
 	if len(pos) == 0 {
 		return errors.New("ca <list|sign|revoke> [name]")
 	}
@@ -365,12 +382,15 @@ func httpGET(c *http.Client, target string) ([]byte, int, error) {
 	return do(c, req)
 }
 
+// httpPUT sends a JSON admin body (the only PUT this CLI makes is the
+// certificate_status DesiredState), so it sets application/json to match what a
+// real puppetserver expects.
 func httpPUT(c *http.Client, target string, body []byte) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, target, bytes.NewReader(body))
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Content-Type", capi.PEMContentType)
+	req.Header.Set("Content-Type", "application/json")
 	return do(c, req)
 }
 
@@ -387,42 +407,58 @@ func do(c *http.Client, req *http.Request) ([]byte, int, error) {
 // --- small utils ----------------------------------------------------------
 
 // parseCommon parses --key value / --key=value / boolean flags by hand to stay
-// dependency-free, returning the flag map and any positional args.
-func parseCommon(args []string) (map[string]string, []string) {
+// dependency-free, returning the flag map and any positional args. An unknown
+// flag (not in allowed) is an error so a typo like --certnam is caught rather
+// than silently ignored.
+func parseCommon(args []string, allowed map[string]bool) (map[string]string, []string, error) {
 	opts := map[string]string{}
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if len(a) > 2 && a[:2] == "--" {
-			key := a[2:]
+			key, val, hasVal := a[2:], "", false
 			if k, v, found := strings.Cut(key, "="); found {
-				opts[k] = v
-				continue
+				key, val, hasVal = k, v, true
 			}
-			// boolean flags
-			if key == "onetime" {
-				opts[key] = "true"
-				continue
+			if !allowed[key] {
+				return nil, nil, fmt.Errorf("unknown flag --%s", key)
 			}
-			if i+1 < len(args) {
-				opts[key] = args[i+1]
+			switch {
+			case hasVal:
+			case key == "onetime": // the only boolean flag
+				val = "true"
+			case i+1 < len(args) && !strings.HasPrefix(args[i+1], "--"):
+				val = args[i+1]
 				i++
-			} else {
-				opts[key] = "true"
+			default:
+				return nil, nil, fmt.Errorf("flag --%s requires a value", key)
 			}
+			opts[key] = val
 		} else {
 			positional = append(positional, a)
 		}
 	}
-	return opts, positional
+	return opts, positional, nil
 }
+
+// flagSet builds an allowed-flag lookup for parseCommon.
+func flagSet(names ...string) map[string]bool {
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}
+
+// commonFlags are accepted by every subcommand.
+var commonFlags = []string{"server", "certname", "ssldir"}
 
 func defaultCertname() string {
 	h, err := os.Hostname()
 	if err != nil || h == "" {
 		return "agent"
 	}
-	return h
+	return strings.ToLower(h) // certnames are lowercase; match the agent library
 }
 
 func splitComma(s string) []string {
@@ -435,20 +471,29 @@ func splitComma(s string) []string {
 	return out
 }
 
-func atoiOr(s string, def int) int {
-	if n, err := strconv.Atoi(s); err == nil && n > 0 {
-		return n
+// atoiOr returns def for an empty string, the parsed integer for a valid one,
+// and an error for a non-empty unparsable value (a typo must not be silently
+// swallowed into the default).
+func atoiOr(s string, def int) (int, error) {
+	if s == "" {
+		return def, nil
 	}
-	return def
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer %q", s)
+	}
+	return n, nil
 }
 
-func durationOr(s string, def time.Duration) time.Duration {
+// durationOr returns def for an empty string, the parsed duration for a valid
+// one, and an error for a non-empty unparsable value.
+func durationOr(s string, def time.Duration) (time.Duration, error) {
 	if s == "" {
-		return def
+		return def, nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return def
+		return 0, fmt.Errorf("invalid duration %q", s)
 	}
-	return d
+	return d, nil
 }

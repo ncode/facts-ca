@@ -82,7 +82,11 @@ func TestParseCommonAndCollectExtensions(t *testing.T) {
 		"--ext=pp_uuid=123",
 		"pos",
 	}
-	opts, pos := parseCommon(args)
+	opts, pos, err := parseCommon(args, flagSet(append(commonFlags,
+		"waitforcert", "onetime", "dns-alt-names", "keylength", "ext", "csr-attributes")...))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if opts["server"] != "ca:8140" || opts["onetime"] != "true" || opts["csr-attributes"] != attrs {
 		t.Fatalf("opts = %v", opts)
 	}
@@ -232,15 +236,36 @@ func TestCLIMainDispatchSuccess(t *testing.T) {
 	runMain(t, "facts-ca-cli", "mtls", "--server", server, "--ssldir", dir, "--url", "https://"+ln.Addr().String()+"/")
 }
 
+func TestParseCommonRejectsUnknownFlag(t *testing.T) {
+	if _, _, err := parseCommon([]string{"--nope", "x"}, flagSet(commonFlags...)); err == nil {
+		t.Fatal("unknown flag accepted")
+	}
+	if _, _, err := parseCommon([]string{"--server", "h"}, flagSet(commonFlags...)); err != nil {
+		t.Fatalf("known flag rejected: %v", err)
+	}
+}
+
 func TestSmallCLIUtils(t *testing.T) {
 	if got := splitComma(" a, ,b,, c "); !slices.Equal(got, []string{"a", "b", "c"}) {
 		t.Fatalf("splitComma = %v", got)
 	}
-	if atoiOr("42", 7) != 42 || atoiOr("-1", 7) != 7 || atoiOr("bad", 7) != 7 {
-		t.Fatal("atoiOr did not honor valid-positive-only fallback")
+	if v, err := atoiOr("42", 7); v != 42 || err != nil {
+		t.Fatalf("atoiOr(42) = %d, %v", v, err)
 	}
-	if durationOr("2s", time.Minute) != 2*time.Second || durationOr("bad", time.Minute) != time.Minute {
-		t.Fatal("durationOr did not parse valid duration or fall back on invalid input")
+	if v, err := atoiOr("", 7); v != 7 || err != nil {
+		t.Fatalf("atoiOr(empty) = %d, %v, want default", v, err)
+	}
+	if _, err := atoiOr("bad", 7); err == nil {
+		t.Fatal("atoiOr should error on non-empty unparsable input")
+	}
+	if v, err := durationOr("2s", time.Minute); v != 2*time.Second || err != nil {
+		t.Fatalf("durationOr(2s) = %v, %v", v, err)
+	}
+	if v, err := durationOr("", time.Minute); v != time.Minute || err != nil {
+		t.Fatalf("durationOr(empty) = %v, %v, want default", v, err)
+	}
+	if _, err := durationOr("bad", time.Minute); err == nil {
+		t.Fatal("durationOr should error on non-empty unparsable input")
 	}
 	if got := joinKeys(map[string]string{"b": "", "a": ""}); got != "a, b" {
 		t.Fatalf("joinKeys = %q", got)
