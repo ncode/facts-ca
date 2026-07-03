@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,9 @@ func TestRunAutosignPolicy(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if runtime.GOOS == "plan9" && tt.mode == "exit2" {
+				t.Skip("plan9 has no numeric exit codes, so exit 2 is indistinguishable from a deny (exit 1)")
+			}
 			exe := filepath.Join(t.TempDir(), "missing")
 			if tt.mode != "" {
 				exe = policyExecutable(t, tt.mode)
@@ -116,6 +120,9 @@ func TestRunAutosignPolicy(t *testing.T) {
 // open. Without WaitDelay this blocks ~10s (until the linger child exits);
 // with it, it returns near the timeout and fails closed.
 func TestRunAutosignPolicyBoundsLingeringChild(t *testing.T) {
+	if runtime.GOOS == "plan9" {
+		t.Skip("cmd.WaitDelay pipe interruption is not supported on plan9")
+	}
 	exe := policyExecutable(t, "spawn-and-linger")
 	start := time.Now()
 	got := runAutosignPolicy(context.Background(), exe, 200*time.Millisecond, policyInput{Version: 1, Certname: "node"})
@@ -131,6 +138,9 @@ func TestRunAutosignPolicyBoundsLingeringChild(t *testing.T) {
 // TestSubmitCSRPolicyLogsOutcome proves policy denials and errors are logged for
 // operators with the certname and captured stderr (ADR 0010).
 func TestSubmitCSRPolicyLogsOutcome(t *testing.T) {
+	if runtime.GOOS == "plan9" {
+		t.Skip("plan9 has no numeric exit codes, so exit 2 is indistinguishable from a deny")
+	}
 	for _, tt := range []struct {
 		mode, want string
 	}{
@@ -157,6 +167,9 @@ func TestSubmitCSRPolicyLogsOutcome(t *testing.T) {
 }
 
 func TestRunAutosignPolicyCapsStderr(t *testing.T) {
+	if runtime.GOOS == "plan9" {
+		t.Skip("plan9 has no numeric exit codes, so the exit-2 policy is classified as a deny, not an error")
+	}
 	got := runAutosignPolicy(context.Background(), policyExecutable(t, "stderr"), 5*time.Second, policyInput{Version: 1, Certname: "node"})
 	if got.outcome != policyError || got.err == nil {
 		t.Fatalf("result = %+v, want policy error", got)
