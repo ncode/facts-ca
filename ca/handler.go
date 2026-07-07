@@ -16,20 +16,11 @@ import (
 const maxCSRBytes = 1 << 20 // 1 MiB is plenty for a PEM CSR
 
 // Status is the certificate_status JSON body (GET /certificate_status/:name and
-// each element of /certificate_statuses/:any). It is the public, re-homed form
-// of the internal wire type; field names match puppetserver exactly.
-type Status struct {
-	Name            string            `json:"name"`
-	State           string            `json:"state"`
-	Fingerprint     string            `json:"fingerprint"`
-	Fingerprints    map[string]string `json:"fingerprints"`
-	SubjectAltN     []string          `json:"subject_alt_names"`
-	DNSAltN         []string          `json:"dns_alt_names"`
-	SerialNumber    json.Number       `json:"serial_number,omitempty"`
-	NotBefore       string            `json:"not_before,omitempty"`
-	NotAfter        string            `json:"not_after,omitempty"`
-	AuthzExtensions map[string]string `json:"authorization_extensions"`
-}
+// each element of /certificate_statuses/:any). Its JSON keys are name, state,
+// fingerprint, fingerprints, subject_alt_names, dns_alt_names, serial_number,
+// not_before, not_after, and authorization_extensions.
+// TestCertificateStatusesWireJSONGolden pins the literal wire keys.
+type Status = capi.CertStatus
 
 // DesiredState is the PUT /certificate_status/:name body: desired_state is
 // "signed" or "revoked"; the optional fields override signing defaults.
@@ -37,23 +28,6 @@ type DesiredState struct {
 	DesiredState string   `json:"desired_state"`
 	DNSAltNames  []string `json:"dns_alt_names,omitempty"`
 	CertTTL      string   `json:"cert_ttl,omitempty"`
-}
-
-// statusFromInternal converts the internal wire status into the public one.
-// The JSON tags are identical, so ./interop.sh guards against drift.
-func statusFromInternal(s capi.CertStatus) Status {
-	return Status{
-		Name:            s.Name,
-		State:           s.State,
-		Fingerprint:     s.Fingerprint,
-		Fingerprints:    s.Fingerprints,
-		SubjectAltN:     s.SubjectAltN,
-		DNSAltN:         s.DNSAltN,
-		SerialNumber:    s.SerialNumber,
-		NotBefore:       s.NotBefore,
-		NotAfter:        s.NotAfter,
-		AuthzExtensions: s.AuthzExtensions,
-	}
 }
 
 // Handler returns the Puppet CA v1 routes so a consumer can mount them on its
@@ -180,7 +154,7 @@ func (c *CA) getStatus(w http.ResponseWriter, r *http.Request) {
 		c.internalError(w, r, err)
 		return
 	}
-	writeJSON(w, statusFromInternal(st))
+	writeJSON(w, st)
 }
 
 func (c *CA) getStatuses(w http.ResponseWriter, r *http.Request) {

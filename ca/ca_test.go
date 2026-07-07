@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/ncode/facts-ca/internal/capi"
+	"github.com/ncode/facts-ca/internal/ppext"
 	"github.com/ncode/facts-ca/pki"
 )
 
@@ -204,6 +206,98 @@ func TestHandlerServesCAAndGatesAdmin(t *testing.T) {
 	}
 	if len(list) != 1 || list[0].Name != "node1" || list[0].State != capi.StateRequested {
 		t.Fatalf("statuses = %+v", list)
+	}
+}
+
+func TestCertificateStatusesWireJSONGolden(t *testing.T) {
+	c := newTestCA(t, Options{})
+
+	exts, err := ppext.BuildExtensions(map[string]string{"pp_authorization": "true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := pki.GenerateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.CreateCSR(key, "auth-node", nil, exts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := submit(t, c, "auth-node", csr); code != http.StatusOK {
+		t.Fatalf("submit auth-node = %d", code)
+	}
+	if err := c.Sign("auth-node", pki.SignOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if code := submit(t, c, "plain-node", csrPEM(t, "plain-node", nil)); code != http.StatusOK {
+		t.Fatalf("submit plain-node = %d", code)
+	}
+
+	rr := adminHTTP(t, c, http.MethodGet, capi.Base+"/certificate_statuses/all", nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET certificate_statuses = %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+	got := normalizeStatusWireJSON(rr.Body.String())
+	want := `[{"name":"auth-node","state":"signed","fingerprint":"<fingerprint>","fingerprints":{"SHA1":"<sha1>","SHA256":"<sha256>","default":"<default>"},"subject_alt_names":[],"dns_alt_names":[],"serial_number":0,"not_before":"<not_before>","not_after":"<not_after>","authorization_extensions":{"pp_authorization":"true"}},{"name":"plain-node","state":"requested","fingerprint":"<fingerprint>","fingerprints":{"SHA1":"<sha1>","SHA256":"<sha256>","default":"<default>"},"subject_alt_names":[],"dns_alt_names":[],"authorization_extensions":{}}]` + "\n"
+	if got != want {
+		t.Fatalf("certificate_statuses JSON\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func normalizeStatusWireJSON(s string) string {
+	replacements := map[*regexp.Regexp]string{
+		regexp.MustCompile(`"fingerprint":"[^"]+"`):  `"fingerprint":"<fingerprint>"`,
+		regexp.MustCompile(`"SHA1":"[^"]+"`):         `"SHA1":"<sha1>"`,
+		regexp.MustCompile(`"SHA256":"[^"]+"`):       `"SHA256":"<sha256>"`,
+		regexp.MustCompile(`"default":"[^"]+"`):      `"default":"<default>"`,
+		regexp.MustCompile(`"serial_number":[0-9]+`): `"serial_number":0`,
+		regexp.MustCompile(`"not_before":"[^"]+"`):   `"not_before":"<not_before>"`,
+		regexp.MustCompile(`"not_after":"[^"]+"`):    `"not_after":"<not_after>"`,
+	}
+	for re, replacement := range replacements {
+		s = re.ReplaceAllString(s, replacement)
+	}
+	return s
+}
+
+func TestDesiredStateWireJSONGolden(t *testing.T) {
+	c := newTestCA(t, Options{})
+	name := "desired-node"
+	if code := submit(t, c, name, csrPEM(t, name, nil)); code != http.StatusOK {
+		t.Fatalf("submit = %d", code)
+	}
+
+	body := `{"desired_state":"signed","dns_alt_names":["desired.alt"],"cert_ttl":"1h"}`
+	rr := adminHTTP(t, c, http.MethodPut, capi.Base+"/certificate_status/"+name, bytes.NewReader([]byte(body)))
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("PUT certificate_status = %d, want 204: %s", rr.Code, rr.Body.String())
+	}
+	pem, err := c.store.GetCert(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crt, err := pki.DecodeCert(pem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(crt.DNSNames, "desired.alt") {
+		t.Fatalf("DNSAltNames from desired_state body = %v, want desired.alt", crt.DNSNames)
+	}
+	if got, want := crt.NotAfter.Sub(crt.NotBefore), time.Hour+pki.DefaultBackdate; got != want {
+		t.Fatalf("CertTTL from desired_state body = %s, want %s", got, want)
+	}
+
+	rr = adminHTTP(t, c, http.MethodPut, capi.Base+"/certificate_status/"+name, bytes.NewReader([]byte(`{"desired_state":"revoked"}`)))
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("PUT revoke desired_state = %d, want 204: %s", rr.Code, rr.Body.String())
+	}
+	st, err := c.Status(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.State != StateRevoked {
+		t.Fatalf("minimal desired_state body set state = %q, want revoked", st.State)
 	}
 }
 

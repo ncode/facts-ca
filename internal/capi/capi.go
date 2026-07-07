@@ -56,11 +56,3 @@ type CertStatus struct {
 	NotAfter        string            `json:"not_after,omitempty"`
 	AuthzExtensions map[string]string `json:"authorization_extensions"`
 }
-
-// DesiredState is the JSON body of PUT /certificate_status/:name. desired_state
-// is "signed" or "revoked"; the optional fields override signing defaults.
-type DesiredState struct {
-	DesiredState string   `json:"desired_state"`
-	DNSAltNames  []string `json:"dns_alt_names,omitempty"`
-	CertTTL      string   `json:"cert_ttl,omitempty"`
-}

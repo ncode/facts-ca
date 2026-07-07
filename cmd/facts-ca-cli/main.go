@@ -12,9 +12,7 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,9 +20,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,22 +118,7 @@ func resolveCommon(opts map[string]string) (*common, error) {
 // discoverCertname returns the single non-CA leaf cert basename in <dir>/certs,
 // or "" if there are zero or several.
 func discoverCertname(dir string) string {
-	entries, err := os.ReadDir(filepath.Join(dir, "certs"))
-	if err != nil {
-		return ""
-	}
-	var found string
-	for _, e := range entries {
-		n := e.Name()
-		if e.IsDir() || n == "ca.pem" || !strings.HasSuffix(n, ".pem") {
-			continue
-		}
-		if found != "" {
-			return "" // ambiguous; require explicit --certname
-		}
-		found = strings.TrimSuffix(n, ".pem")
-	}
-	return found
+	return ssldir.DiscoverCertname(dir)
 }
 
 // --- bootstrap ------------------------------------------------------------
@@ -287,12 +268,22 @@ func cmdMTLS(args []string) error {
 	}
 	// Verify the dialed service against the pinned CA (HTTPClient uses the URL's
 	// host as ServerName), so mtls works for any service, not only the CA host.
-	body, code, err := httpGET(id.HTTPClient(), target)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", capi.PEMContentType)
+	resp, err := id.HTTPClient().Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return err
 	}
 	// Diagnostics go to stderr so stdout carries only the response body (pipeable).
-	fmt.Fprintf(os.Stderr, "HTTP %d from %s using client cert CN=%s\n", code, target, id.Certname())
+	fmt.Fprintf(os.Stderr, "HTTP %d from %s using client cert CN=%s\n", resp.StatusCode, target, id.Certname())
 	_, _ = os.Stdout.Write(body)
 	if len(body) > 0 && body[len(body)-1] != '\n' {
 		fmt.Println()
@@ -318,19 +309,11 @@ func cmdCA(args []string) error {
 	if err != nil {
 		return err
 	}
-	client := mtlsClient(id, c.host)
-	base := "https://" + c.server + capi.Base
+	client := caAdminClient(c, id)
 	switch pos[0] {
 	case "list":
-		body, code, err := httpGET(client, base+"/certificate_statuses/all")
+		list, err := client.Statuses(context.Background())
 		if err != nil {
-			return err
-		}
-		if code != http.StatusOK {
-			return fmt.Errorf("server returned %d: %s", code, body)
-		}
-		var list []ca.Status
-		if err := json.Unmarshal(body, &list); err != nil {
 			return err
 		}
 		for _, s := range list {
@@ -345,13 +328,14 @@ func cmdCA(args []string) error {
 		if pos[0] == "revoke" {
 			state = ca.StateRevoked
 		}
-		payload, _ := json.Marshal(ca.DesiredState{DesiredState: state})
-		_, code, err := httpPUT(client, base+"/certificate_status/"+url.PathEscape(pos[1]), payload)
+		switch state {
+		case ca.StateSigned:
+			err = client.Sign(context.Background(), pos[1])
+		case ca.StateRevoked:
+			err = client.Revoke(context.Background(), pos[1])
+		}
 		if err != nil {
 			return err
-		}
-		if code != http.StatusNoContent && code != http.StatusOK {
-			return fmt.Errorf("server returned %d", code)
 		}
 		verb := map[string]string{"sign": "signed", "revoke": "revoked"}[pos[0]]
 		fmt.Printf("%s: %s\n", pos[1], verb)
@@ -367,41 +351,12 @@ func loadIdentity(c *common) (*agent.Identity, error) {
 	return agent.Load(c.dir, c.certname)
 }
 
-func mtlsClient(id *agent.Identity, host string) *http.Client {
+func caAdminClient(c *common, id *agent.Identity) *ca.Client {
+	return ca.NewClient(c.server, caAdminHTTPClient(id, c.host))
+}
+
+func caAdminHTTPClient(id *agent.Identity, host string) *http.Client {
 	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{TLSClientConfig: id.ClientTLSConfig(host)}}
-}
-
-// --- tiny HTTP helpers ----------------------------------------------------
-
-func httpGET(c *http.Client, target string) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Accept", capi.PEMContentType)
-	return do(c, req)
-}
-
-// httpPUT sends a JSON admin body (the only PUT this CLI makes is the
-// certificate_status DesiredState), so it sets application/json to match what a
-// real puppetserver expects.
-func httpPUT(c *http.Client, target string, body []byte) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPut, target, bytes.NewReader(body))
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	return do(c, req)
-}
-
-func do(c *http.Client, req *http.Request) ([]byte, int, error) {
-	resp, err := c.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	return b, resp.StatusCode, err
 }
 
 // --- small utils ----------------------------------------------------------
