@@ -204,14 +204,14 @@ func (e *enroller) loadFromDisk() (id *Identity, ok bool, err error) {
 	if err := validatePinnedCA(caPEM, e.cfg); err != nil {
 		return nil, false, err // stored CA contradicts an explicit pin
 	}
-	certPEM, err := os.ReadFile(e.ssl.CertPath())
+	certPEM, err := e.ssl.ReadCert()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("read stored certificate: %w", err)
 	}
-	keyPEM, err := os.ReadFile(e.ssl.PrivateKeyPath())
+	keyPEM, err := e.ssl.ReadPrivateKey()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -418,7 +418,7 @@ func (e *enroller) storedCRL() []byte {
 	if e.ssl == nil {
 		return nil
 	}
-	b, _ := os.ReadFile(e.ssl.CRLPath())
+	b, _ := e.ssl.ReadCRL()
 	return b
 }
 

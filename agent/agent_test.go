@@ -326,6 +326,12 @@ func TestLoadLocalOnly(t *testing.T) {
 	if id.Certname() != "loadnode" {
 		t.Fatalf("certname = %q", id.Certname())
 	}
+	if err := os.WriteFile(filepath.Join(dir, "crl.pem"), []byte("not a crl"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(dir, "loadnode"); err != nil {
+		t.Fatalf("Load with corrupt stored CRL should remain non-fatal: %v", err)
+	}
 }
 
 func TestValidationFailures(t *testing.T) {

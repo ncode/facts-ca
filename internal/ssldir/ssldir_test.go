@@ -1,6 +1,7 @@
 package ssldir
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -29,6 +30,9 @@ func TestLoadOrCreateKeyReadErrorDoesNotRegenerate(t *testing.T) {
 
 func TestLoadOrCreateKeyCreatesLayoutAndReusesKey(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "private_keys"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	ssl := New(dir, "node1")
 
 	key, err := ssl.LoadOrCreateKey(2048)
@@ -42,6 +46,12 @@ func TestLoadOrCreateKeyCreatesLayoutAndReusesKey(t *testing.T) {
 		mode := fileMode(t, filepath.Join(dir, "private_keys"))
 		if mode != 0o700 {
 			t.Fatalf("private_keys mode = %o, want 700", mode)
+		}
+		if mode := fileMode(t, ssl.PrivateKeyPath()); mode != 0o600 {
+			t.Fatalf("private key mode = %o, want 600", mode)
+		}
+		if mode := fileMode(t, ssl.PublicKeyPath()); mode != 0o644 {
+			t.Fatalf("public key mode = %o, want 644", mode)
 		}
 	}
 
@@ -77,12 +87,13 @@ func TestPathsAndPEMWriters(t *testing.T) {
 		name string
 		path string
 		fn   func([]byte) error
+		read func() ([]byte, error)
 		data []byte
 	}{
-		{"csr", ssl.CSRPath(), ssl.WriteCSR, []byte("csr")},
-		{"cert", ssl.CertPath(), ssl.WriteCert, []byte("cert")},
-		{"ca", ssl.CACertPath(), ssl.WriteCACert, []byte("ca")},
-		{"crl", ssl.CRLPath(), ssl.WriteCRL, []byte("crl")},
+		{"csr", ssl.CSRPath(), ssl.WriteCSR, nil, []byte("csr")},
+		{"cert", ssl.CertPath(), ssl.WriteCert, ssl.ReadCert, []byte("cert")},
+		{"ca", ssl.CACertPath(), ssl.WriteCACert, ssl.ReadCACert, []byte("ca")},
+		{"crl", ssl.CRLPath(), ssl.WriteCRL, ssl.ReadCRL, []byte("crl")},
 	}
 	for _, tt := range writes {
 		if err := tt.fn(tt.data); err != nil {
@@ -95,16 +106,68 @@ func TestPathsAndPEMWriters(t *testing.T) {
 		if string(got) != string(tt.data) {
 			t.Fatalf("%s contents = %q, want %q", tt.path, got, tt.data)
 		}
-	}
-	gotCA, err := ssl.ReadCACert()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(gotCA) != "ca" {
-		t.Fatalf("ReadCACert = %q", gotCA)
+		if tt.read != nil {
+			got, err := tt.read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(tt.data) {
+				t.Fatalf("Read%s = %q, want %q", tt.name, got, tt.data)
+			}
+		}
 	}
 	if !ssl.HasCert() {
 		t.Fatal("HasCert stayed false after WriteCert")
+	}
+	if runtime.GOOS != "windows" {
+		for _, path := range []string{ssl.CSRPath(), ssl.CertPath(), ssl.CACertPath(), ssl.CRLPath()} {
+			if mode := fileMode(t, path); mode != 0o644 {
+				t.Fatalf("%s mode = %o, want 644", path, mode)
+			}
+		}
+	}
+
+	missing := New(t.TempDir(), "missing")
+	for name, read := range map[string]func() ([]byte, error){
+		"cert":        missing.ReadCert,
+		"private key": missing.ReadPrivateKey,
+		"ca cert":     missing.ReadCACert,
+		"crl":         missing.ReadCRL,
+	} {
+		if _, err := read(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing %s err = %v, want os.ErrNotExist", name, err)
+		}
+	}
+}
+
+func TestDiscoverCertnameRequiresExactlyOneLeaf(t *testing.T) {
+	dir := t.TempDir()
+	if got := DiscoverCertname(dir); got != "" {
+		t.Fatalf("discover missing certs = %q, want empty", got)
+	}
+	certs := filepath.Join(dir, "certs")
+	if err := os.MkdirAll(filepath.Join(certs, "subdir.pem"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ca.pem", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(certs, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := DiscoverCertname(dir); got != "" {
+		t.Fatalf("discover with only CA/non-PEM/dir = %q, want empty", got)
+	}
+	if err := os.WriteFile(filepath.Join(certs, "node1.pem"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DiscoverCertname(dir); got != "node1" {
+		t.Fatalf("discover single leaf = %q, want node1", got)
+	}
+	if err := os.WriteFile(filepath.Join(certs, "node2.pem"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DiscoverCertname(dir); got != "" {
+		t.Fatalf("discover ambiguous leaves = %q, want empty", got)
 	}
 }
 

@@ -140,21 +140,12 @@ func (c *CA) Clean(name string) error { return c.store.Clean(name) }
 
 // Status returns the certificate status for one certname.
 func (c *CA) Status(name string) (Status, error) {
-	st, err := c.store.Status(name)
-	return statusFromInternal(st), err
+	return c.store.Status(name)
 }
 
 // Statuses lists every known certname (signed + pending).
 func (c *CA) Statuses() ([]Status, error) {
-	list, err := c.store.Statuses()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Status, len(list))
-	for i, s := range list {
-		out[i] = statusFromInternal(s)
-	}
-	return out, nil
+	return c.store.Statuses()
 }
 
 // --- TLS / serving --------------------------------------------------------

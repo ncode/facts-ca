@@ -1,19 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rsa"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ncode/facts-ca/agent"
 	capkg "github.com/ncode/facts-ca/ca"
+	"github.com/ncode/facts-ca/internal/capi"
+	"github.com/ncode/facts-ca/internal/ssldir"
+	"github.com/ncode/facts-ca/pki"
 )
 
 func TestResolveCommonDefaultsPortAndDiscoversCertname(t *testing.T) {
@@ -35,37 +43,6 @@ func TestResolveCommonDefaultsPortAndDiscoversCertname(t *testing.T) {
 	}
 	if c.server != "ca.example.com:8140" || c.host != "ca.example.com" || c.certname != "node1" || c.dir != dir {
 		t.Fatalf("resolved common = %+v", c)
-	}
-}
-
-func TestDiscoverCertnameRequiresExactlyOneLeaf(t *testing.T) {
-	dir := t.TempDir()
-	if got := discoverCertname(dir); got != "" {
-		t.Fatalf("discover missing certs = %q, want empty", got)
-	}
-	certs := filepath.Join(dir, "certs")
-	if err := os.MkdirAll(certs, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"ca.pem", "notes.txt"} {
-		if err := os.WriteFile(filepath.Join(certs, name), nil, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if got := discoverCertname(dir); got != "" {
-		t.Fatalf("discover with only CA/non-PEM = %q, want empty", got)
-	}
-	if err := os.WriteFile(filepath.Join(certs, "node1.pem"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := discoverCertname(dir); got != "node1" {
-		t.Fatalf("discover single leaf = %q, want node1", got)
-	}
-	if err := os.WriteFile(filepath.Join(certs, "node2.pem"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := discoverCertname(dir); got != "" {
-		t.Fatalf("discover ambiguous leaves = %q, want empty", got)
 	}
 }
 
@@ -120,8 +97,13 @@ func TestBootstrapCAAdminAndMTLSCommands(t *testing.T) {
 		"--csr-attributes", attrs,
 		"--ext", "pp_role=admin",
 	}
-	if err := cmdBootstrap(args); err != nil {
+	out, err := captureStdout(t, func() error { return cmdBootstrap(args) })
+	if err != nil {
 		t.Fatalf("cmdBootstrap: %v", err)
+	}
+	wantStoredAt := "certificate issued; stored at " + ssldir.New(dir, "client").CertPath() + "\n"
+	if !strings.Contains(out, wantStoredAt) {
+		t.Fatalf("bootstrap stdout = %q, want contains %q", out, wantStoredAt)
 	}
 	if err := cmdBootstrap(args); err != nil {
 		t.Fatalf("cmdBootstrap reuse: %v", err)
@@ -161,6 +143,110 @@ func TestBootstrapCAAdminAndMTLSCommands(t *testing.T) {
 	}
 }
 
+func TestCAAdminHTTPClientKeepsFrozenBareTransport(t *testing.T) {
+	server := cliCAServer(t, true, true)
+	id, err := agent.Enroll(context.Background(), agent.Config{
+		Server: server, Certname: "admin-client", KeyBits: 2048, TrustOnFirstUse: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc := caAdminHTTPClient(id, "127.0.0.1")
+	if hc.Timeout != 30*time.Second {
+		t.Fatalf("timeout = %s, want 30s", hc.Timeout)
+	}
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", hc.Transport)
+	}
+	if tr.Proxy != nil {
+		t.Fatal("ca admin transport unexpectedly enables proxy support")
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.ServerName != "127.0.0.1" {
+		t.Fatalf("TLS config = %#v", tr.TLSClientConfig)
+	}
+}
+
+func TestCmdCAOutputFormatting(t *testing.T) {
+	c, err := capkg.Init(capkg.Options{Dir: t.TempDir(), CAName: "test-ca", Hostnames: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeCLIIdentity(t, c, dir, "admin")
+	submitCLIRequest(t, c, "target")
+	server := serveCLICA(t, c)
+
+	out, err := captureStdout(t, func() error {
+		return cmdCA([]string{"--server", server, "--certname", "admin", "--ssldir", dir, "sign", "target"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "target: signed\n" {
+		t.Fatalf("sign stdout = %q", out)
+	}
+	out, err = captureStdout(t, func() error {
+		return cmdCA([]string{"--server", server, "--certname", "admin", "--ssldir", dir, "list"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRow := fmt.Sprintf("%-40s %-10s ", "target", "signed")
+	if !strings.Contains(out, wantRow) {
+		t.Fatalf("list stdout = %q, want row prefix %q", out, wantRow)
+	}
+	out, err = captureStdout(t, func() error {
+		return cmdCA([]string{"--server", server, "--certname", "admin", "--ssldir", dir, "revoke", "target"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out != "target: revoked\n" {
+		t.Fatalf("revoke stdout = %q", out)
+	}
+}
+
+func TestCLIMainExitCodes(t *testing.T) {
+	if mode := os.Getenv("FACTS_CA_CLI_EXIT_TEST"); mode != "" {
+		switch mode {
+		case "usage":
+			os.Args = []string{"facts-ca-cli"}
+		case "error":
+			os.Args = []string{"facts-ca-cli", "mtls", "--server", "ca"}
+		}
+		main()
+		return
+	}
+	tests := []struct {
+		name       string
+		wantCode   int
+		wantStderr string
+	}{
+		{"usage", 2, "facts-ca-cli"},
+		{"error", 1, "error: --url https://host/path is required\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestCLIMainExitCodes")
+			cmd.Env = append(os.Environ(), "FACTS_CA_CLI_EXIT_TEST="+tt.name)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			exit, ok := err.(*exec.ExitError)
+			if !ok {
+				t.Fatalf("err = %v, want exit %d", err, tt.wantCode)
+			}
+			if exit.ExitCode() != tt.wantCode {
+				t.Fatalf("exit = %d, want %d", exit.ExitCode(), tt.wantCode)
+			}
+			if !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Fatalf("stderr = %q, want contains %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
 func TestCommandErrorPaths(t *testing.T) {
 	if _, err := resolveCommon(map[string]string{}); err == nil {
 		t.Fatal("resolveCommon without server succeeded")
@@ -182,25 +268,6 @@ func TestCommandErrorPaths(t *testing.T) {
 	}
 	if err := cmdCA(nil); err == nil {
 		t.Fatal("cmdCA without subcommand succeeded")
-	}
-	if _, _, err := httpGET(http.DefaultClient, "://bad-url"); err == nil {
-		t.Fatal("httpGET accepted malformed URL")
-	}
-	if _, _, err := httpPUT(http.DefaultClient, "://bad-url", nil); err == nil {
-		t.Fatal("httpPUT accepted malformed URL")
-	}
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("body"))
-	}))
-	t.Cleanup(srv.Close)
-	body, code, err := httpGET(srv.Client(), srv.URL)
-	if err != nil || code != http.StatusOK || string(body) != "body" {
-		t.Fatalf("httpGET server = body %q code %d err %v", body, code, err)
-	}
-	_, code, err = httpPUT(srv.Client(), srv.URL, []byte("x"))
-	if err != nil || code != http.StatusOK {
-		t.Fatalf("httpPUT server = code %d err %v", code, err)
 	}
 }
 
@@ -292,6 +359,11 @@ func cliCAServer(t *testing.T, autosign, allowSAN bool) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serveCLICA(t, c)
+}
+
+func serveCLICA(t *testing.T, c *capkg.CA) string {
+	t.Helper()
 	cfg, err := c.ServerTLSConfig()
 	if err != nil {
 		t.Fatal(err)
@@ -304,4 +376,76 @@ func cliCAServer(t *testing.T, autosign, allowSAN bool) string {
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return ln.Addr().String()
+}
+
+func writeCLIIdentity(t *testing.T, c *capkg.CA, dir, name string) {
+	t.Helper()
+	key := submitCLIRequest(t, c, name)
+	if err := c.Sign(name, pki.SignOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, capi.Base+"/certificate/"+name, nil)
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET certificate/%s = %d: %s", name, rr.Code, rr.Body.String())
+	}
+	ssl := ssldir.New(dir, name)
+	if err := ssl.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := pki.EncodePublicKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := []func() error{
+		func() error { return ssl.WriteCACert(c.CACertPEM()) },
+		func() error { return ssl.WriteCert(rr.Body.Bytes()) },
+		func() error { return ssl.WriteCSR(nil) },
+		func() error { return ssl.WriteCRL(nil) },
+		func() error { return os.WriteFile(ssl.PrivateKeyPath(), pki.EncodePrivateKey(key), 0o600) },
+		func() error { return os.WriteFile(ssl.PublicKeyPath(), pub, 0o644) },
+	}
+	for _, write := range writes {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func submitCLIRequest(t *testing.T, c *capkg.CA, name string) *rsa.PrivateKey {
+	t.Helper()
+	key, err := pki.GenerateKey(2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := pki.CreateCSR(key, name, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, capi.Base+"/certificate_request/"+name, bytes.NewReader(csr))
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("PUT certificate_request/%s = %d: %s", name, rr.Code, rr.Body.String())
+	}
+	return key
+}
+
+func captureStdout(t *testing.T, fn func() error) (string, error) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	callErr := fn()
+	_ = w.Close()
+	os.Stdout = old
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out), callErr
 }
