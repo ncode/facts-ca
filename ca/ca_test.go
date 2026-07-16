@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -457,6 +458,74 @@ func TestOpenServerTLSConfigAndCleanFacade(t *testing.T) {
 	}
 	if err := c.ListenAndServe("bad-addr"); err == nil {
 		t.Fatal("ListenAndServe with invalid addr succeeded")
+	}
+}
+
+func TestCleanFacadeRevokesSignedCertificate(t *testing.T) {
+	c := newTestCA(t, Options{})
+	if code := submit(t, c, "node", csrPEM(t, "node", nil)); code != http.StatusOK {
+		t.Fatalf("submit = %d, want 200", code)
+	}
+	if err := c.Sign("node", pki.SignOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	pem, err := c.store.GetCert("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	crt, err := pki.DecodeCert(pem)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Clean("node"); err != nil {
+		t.Fatalf("Clean: %v", err)
+	}
+	if _, err := c.Status("node"); err == nil {
+		t.Fatal("Status after Clean succeeded, want not found")
+	}
+	revoked, err := c.store.IsRevoked(crt.SerialNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !revoked {
+		t.Fatal("Clean removed a signed certificate without revoking its serial")
+	}
+}
+
+func TestCleanHandlerResponses(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Init(Options{Dir: dir, CAName: "test-ca"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"clean", "broken"} {
+		if code := submit(t, c, name, csrPEM(t, name, nil)); code != http.StatusOK {
+			t.Fatalf("submit %s = %d, want 200", name, code)
+		}
+		if err := c.Sign(name, pki.SignOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rr := adminHTTP(t, c, http.MethodDelete, capi.Base+"/certificate_status/clean", nil)
+	if rr.Code != http.StatusNoContent || rr.Body.Len() != 0 {
+		t.Fatalf("successful DELETE = %d/%q, want 204/empty", rr.Code, rr.Body.String())
+	}
+	rr = adminHTTP(t, c, http.MethodDelete, capi.Base+"/certificate_status/clean", nil)
+	if rr.Code != http.StatusNotFound || rr.Body.String() != "not found\n" {
+		t.Fatalf("missing DELETE = %d/%q, want 404/not found", rr.Code, rr.Body.String())
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "ca_crl.pem"), []byte("not a crl"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rr = adminHTTP(t, c, http.MethodDelete, capi.Base+"/certificate_status/broken", nil)
+	if rr.Code != http.StatusInternalServerError || rr.Body.String() != "internal server error\n" {
+		t.Fatalf("failed DELETE = %d/%q, want 500/internal server error", rr.Code, rr.Body.String())
+	}
+	if _, err := c.store.GetCert("broken"); err != nil {
+		t.Fatalf("signed certificate removed after failed DELETE: %v", err)
 	}
 }
 

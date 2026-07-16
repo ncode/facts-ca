@@ -4,6 +4,12 @@
 
 ### Changed
 
+- `ca.Clean` now performs the complete Puppet lifecycle under one store lock:
+  revoke a signed certificate, then remove it and any pending CSR. HTTP and
+  offline CLI cleanup use the same operation, closing the autosign race and
+  preserving artifacts when revocation or deletion fails.
+- Raised the minimum Go version from 1.26.4 to 1.26.5 for the `crypto/tls`
+  security fix tracked as GO-2026-5856.
 - Reworked into a reusable toolkit. The enrollment flow and mTLS transport, and
   the CA's HTTP handlers and serving, moved out of the two `main()` functions
   into public packages:

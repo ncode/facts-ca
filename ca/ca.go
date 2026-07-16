@@ -134,8 +134,7 @@ func (c *CA) Sign(name string, opts pki.SignOpts) error { return c.store.Sign(na
 // Revoke adds name's serial to the CRL.
 func (c *CA) Revoke(name string) error { return c.store.Revoke(name) }
 
-// Clean removes a host's signed cert and any pending CSR. It does not revoke;
-// call Revoke first if you also want the serial on the CRL.
+// Clean revokes a host's signed cert, then removes it and any pending CSR.
 func (c *CA) Clean(name string) error { return c.store.Clean(name) }
 
 // Status returns the certificate status for one certname.

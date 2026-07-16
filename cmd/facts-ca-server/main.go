@@ -73,12 +73,6 @@ func adminMain(action string, args []string) {
 		case "revoke":
 			err = c.Revoke(name)
 		case "clean":
-			// A real revoke failure must abort the clean, not silently delete the
-			// signed cert while leaving its serial off the CRL; only "not found"
-			// (nothing to revoke) is ignored.
-			if rerr := c.Revoke(name); rerr != nil && !errors.Is(rerr, ca.ErrNotFound) {
-				fatal("clean %s: revoke: %v", name, rerr)
-			}
 			err = c.Clean(name)
 		}
 		if err != nil {

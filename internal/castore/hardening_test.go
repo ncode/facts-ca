@@ -2,9 +2,12 @@ package castore
 
 import (
 	"bytes"
+	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/ncode/facts-ca/pki"
@@ -175,4 +178,241 @@ func TestRevokeFailsLoudLeavesCRLIntact(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Fatal("CRL changed despite the failed write")
 	}
+}
+
+func TestCleanRevokesSignedCertificate(t *testing.T) {
+	ca := mustInit(t, Options{})
+	issueCertificate(t, ca, "node")
+	serial := mustCert(t, ca, "node").SerialNumber
+
+	if err := ca.Clean("node"); err != nil {
+		t.Fatalf("Clean: %v", err)
+	}
+	if got := revocationCount(t, ca, serial); got != 1 {
+		t.Fatalf("revocation count = %d, want 1", got)
+	}
+	if _, err := ca.GetCert("node"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetCert after Clean = %v, want ErrNotFound", err)
+	}
+}
+
+func TestCleanPendingIgnoresBrokenCRL(t *testing.T) {
+	for _, mode := range []string{"missing", "corrupt"} {
+		t.Run(mode, func(t *testing.T) {
+			ca := mustInit(t, Options{})
+			if _, err := ca.SubmitCSR("node", csrFor(t, "node")); err != nil {
+				t.Fatal(err)
+			}
+			crlPath := filepath.Join(ca.dir, "ca_crl.pem")
+			switch mode {
+			case "missing":
+				if err := os.Remove(crlPath); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				if err := os.WriteFile(crlPath, []byte("bad crl"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := ca.Clean("node"); err != nil {
+				t.Fatalf("Clean pending with %s CRL: %v", mode, err)
+			}
+			if _, err := ca.GetCSR("node"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetCSR after Clean = %v, want ErrNotFound", err)
+			}
+			if mode == "missing" {
+				if _, err := os.Stat(crlPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("missing CRL after Clean = %v, want not exist", err)
+				}
+			} else if got, err := os.ReadFile(crlPath); err != nil || string(got) != "bad crl" {
+				t.Fatalf("corrupt CRL after Clean = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestCleanAlreadyRevokedDoesNotRewriteCRL(t *testing.T) {
+	ca := mustInit(t, Options{})
+	issueCertificate(t, ca, "node")
+	serial := mustCert(t, ca, "node").SerialNumber
+	if err := ca.Revoke("node"); err != nil {
+		t.Fatal(err)
+	}
+	crlPath := filepath.Join(ca.dir, "ca_crl.pem")
+	before, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ca.Clean("node"); err != nil {
+		t.Fatalf("Clean already revoked: %v", err)
+	}
+	after, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("Clean rewrote the CRL for an already-revoked certificate")
+	}
+	if got := revocationCount(t, ca, serial); got != 1 {
+		t.Fatalf("revocation count = %d, want 1", got)
+	}
+	if err := ca.Clean("node"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second Clean = %v, want ErrNotFound", err)
+	}
+	again, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, again) {
+		t.Fatal("repeated Clean rewrote the CRL")
+	}
+}
+
+func TestCleanRevocationFailurePreservesArtifacts(t *testing.T) {
+	for _, mode := range []string{"missing", "corrupt"} {
+		t.Run(mode, func(t *testing.T) {
+			ca := mustInit(t, Options{})
+			issueCertificate(t, ca, "node")
+			writePendingCSR(t, ca, "node")
+			crlPath := filepath.Join(ca.dir, "ca_crl.pem")
+			switch mode {
+			case "missing":
+				if err := os.Remove(crlPath); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt":
+				if err := os.WriteFile(crlPath, []byte("bad crl"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := ca.Clean("node")
+			if err == nil || !strings.HasPrefix(err.Error(), "revoke: ") {
+				t.Fatalf("Clean with %s CRL = %v, want revoke error", mode, err)
+			}
+			assertCleanArtifactsPresent(t, ca, "node")
+		})
+	}
+}
+
+func TestCleanCRLWriteFailurePreservesArtifacts(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("directory-permission failure injection is POSIX-specific")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	ca := mustInit(t, Options{})
+	issueCertificate(t, ca, "node")
+	writePendingCSR(t, ca, "node")
+	crlPath := filepath.Join(ca.dir, "ca_crl.pem")
+	before, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ca.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ca.dir, 0o755) })
+	err = ca.Clean("node")
+	_ = os.Chmod(ca.dir, 0o755)
+	if err == nil || !strings.HasPrefix(err.Error(), "revoke: ") {
+		t.Fatalf("Clean with unwritable cadir = %v, want revoke error", err)
+	}
+	assertCleanArtifactsPresent(t, ca, "node")
+	after, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("CRL changed despite the failed write")
+	}
+}
+
+func TestCleanDeletionFailureRetainsRevokedCertificate(t *testing.T) {
+	ca := mustInit(t, Options{})
+	issueCertificate(t, ca, "node")
+	serial := mustCert(t, ca, "node").SerialNumber
+	requestPath := filepath.Join(ca.dir, "requests", "node.pem")
+	if err := os.Mkdir(requestPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(requestPath, "keep"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ca.Clean("node"); err == nil {
+		t.Fatal("Clean with undeletable request = nil error")
+	}
+	if _, err := ca.GetCert("node"); err != nil {
+		t.Fatalf("GetCert after deletion failure: %v", err)
+	}
+	if got := revocationCount(t, ca, serial); got != 1 {
+		t.Fatalf("revocation count after deletion failure = %d, want 1", got)
+	}
+	crlPath := filepath.Join(ca.dir, "ca_crl.pem")
+	beforeRetry, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(requestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := ca.Clean("node"); err != nil {
+		t.Fatalf("Clean retry: %v", err)
+	}
+	afterRetry, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeRetry, afterRetry) {
+		t.Fatal("Clean retry rewrote the CRL")
+	}
+	if _, err := ca.GetCert("node"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetCert after retry = %v, want ErrNotFound", err)
+	}
+}
+
+func issueCertificate(t *testing.T, ca *CA, name string) {
+	t.Helper()
+	if signed, err := ca.SubmitCSR(name, csrFor(t, name)); err != nil || signed {
+		t.Fatalf("SubmitCSR(%q) = %v, %v; want pending", name, signed, err)
+	}
+	if err := ca.Sign(name, pki.SignOpts{}); err != nil {
+		t.Fatalf("Sign(%q): %v", name, err)
+	}
+}
+
+func writePendingCSR(t *testing.T, ca *CA, name string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(ca.dir, "requests", name+".pem"), csrFor(t, name), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCleanArtifactsPresent(t *testing.T, ca *CA, name string) {
+	t.Helper()
+	if _, err := ca.GetCert(name); err != nil {
+		t.Errorf("GetCert after failed Clean: %v", err)
+	}
+	if _, err := ca.GetCSR(name); err != nil {
+		t.Errorf("GetCSR after failed Clean: %v", err)
+	}
+}
+
+func revocationCount(t *testing.T, ca *CA, serial *big.Int) int {
+	t.Helper()
+	revoked, err := ca.readRevokedLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, entry := range revoked {
+		if serial.Cmp(entry.Serial) == 0 {
+			count++
+		}
+	}
+	return count
 }

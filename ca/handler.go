@@ -214,14 +214,7 @@ func (c *CA) putStatus(w http.ResponseWriter, r *http.Request) {
 
 func (c *CA) delStatus(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	// Revoke before clean, matching `puppetserver ca clean`. A real revoke
-	// failure (e.g. a corrupt CRL) must abort the clean, not silently delete the
-	// signed cert while its serial stays off the CRL; only "not found" is ignored.
-	if err := c.store.Revoke(name); err != nil && !errors.Is(err, castore.ErrNotFound) {
-		c.internalError(w, r, err)
-		return
-	}
-	switch err := c.store.Clean(name); {
+	switch err := c.Clean(name); {
 	case errors.Is(err, castore.ErrNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
 	case err != nil:
