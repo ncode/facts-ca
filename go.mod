@@ -1,6 +1,6 @@
 module github.com/ncode/facts-ca
 
-go 1.26.4
+go 1.26.5
 
 tool golang.org/x/vuln/cmd/govulncheck
 

@@ -418,6 +418,11 @@ func (c *CA) Revoke(name string) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.revokeLocked(name)
+}
+
+// revokeLocked adds name's serial to the CRL. c.mu must be held.
+func (c *CA) revokeLocked(name string) error {
 	b, err := os.ReadFile(c.path("signed", name+".pem"))
 	if errors.Is(err, os.ErrNotExist) {
 		return ErrNotFound
@@ -700,24 +705,27 @@ func (c *CA) writeCRL(revoked []pki.RevokedEntry) error {
 // CRL returns the current CRL PEM.
 func (c *CA) CRL() ([]byte, error) { return os.ReadFile(c.path("ca_crl.pem")) }
 
-// Clean removes a host's signed cert and any pending CSR (DELETE
-// certificate_status). It does not revoke; call Revoke first if needed.
+// Clean revokes a host's signed cert, then removes it and any pending CSR
+// (DELETE certificate_status).
 func (c *CA) Clean(name string) error {
 	if !ValidName(name) {
 		return ErrNotFound
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e1 := os.Remove(c.path("signed", name+".pem"))
-	e2 := os.Remove(c.path("requests", name+".pem"))
-	if errors.Is(e1, os.ErrNotExist) && errors.Is(e2, os.ErrNotExist) {
+	if err := c.revokeLocked(name); err != nil && !errors.Is(err, ErrNotFound) {
+		return fmt.Errorf("revoke: %w", err)
+	}
+	requestErr := os.Remove(c.path("requests", name+".pem"))
+	if requestErr != nil && !errors.Is(requestErr, os.ErrNotExist) {
+		return requestErr
+	}
+	certErr := os.Remove(c.path("signed", name+".pem"))
+	if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
+		return certErr
+	}
+	if errors.Is(requestErr, os.ErrNotExist) && errors.Is(certErr, os.ErrNotExist) {
 		return ErrNotFound
-	}
-	if e1 != nil && !errors.Is(e1, os.ErrNotExist) {
-		return e1 // surface real failures (e.g. permissions) instead of "cleaned"
-	}
-	if e2 != nil && !errors.Is(e2, os.ErrNotExist) {
-		return e2
 	}
 	return nil
 }

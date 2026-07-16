@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,6 +67,89 @@ func TestAdminMainOfflineFlow(t *testing.T) {
 	adminMain("clean", []string{"-cadir", dir, "node1"})
 	if _, err := reopened.Status("node1"); err == nil {
 		t.Fatal("status after clean succeeded, want not found")
+	}
+}
+
+func TestCleanCommandContract(t *testing.T) {
+	if os.Getenv("FACTS_CA_SERVER_CLEAN_HELPER") != "" {
+		os.Args = []string{
+			"facts-ca-server", "clean",
+			"-cadir", os.Getenv("FACTS_CA_SERVER_CLEAN_DIR"),
+			os.Getenv("FACTS_CA_SERVER_CLEAN_NAME"),
+		}
+		main()
+		os.Exit(0)
+	}
+
+	tests := []struct {
+		name       string
+		certname   string
+		wantExit   int
+		wantStdout string
+		wantStderr string
+	}{
+		{"success", "node", 0, "node: cleaned\n", ""},
+		{"missing", "missing", 1, "", "clean missing: not found"},
+		{"corrupt CRL", "broken", 1, "", "clean broken: revoke: corrupt CRL "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c, err := capkg.Init(capkg.Options{Dir: dir, CAName: "test-ca"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.name != "missing" {
+				submitCSR(t, c, tt.certname)
+				if err := c.Sign(tt.certname, pki.SignOpts{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.name == "corrupt CRL" {
+				if err := os.WriteFile(filepath.Join(dir, "ca_crl.pem"), []byte("not a crl"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCleanCommandContract$")
+			cmd.Env = append(os.Environ(),
+				"FACTS_CA_SERVER_CLEAN_HELPER=1",
+				"FACTS_CA_SERVER_CLEAN_DIR="+dir,
+				"FACTS_CA_SERVER_CLEAN_NAME="+tt.certname,
+			)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err = cmd.Run()
+			gotExit := 0
+			if err != nil {
+				exit, ok := errors.AsType[*exec.ExitError](err)
+				if !ok {
+					t.Fatalf("run helper: %v", err)
+				}
+				gotExit = exit.ExitCode()
+			}
+			if gotExit != tt.wantExit {
+				t.Fatalf("exit = %d, want %d; stderr=%q", gotExit, tt.wantExit, stderr.String())
+			}
+			if stdout.String() != tt.wantStdout {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), tt.wantStdout)
+			}
+			if tt.wantStderr == "" && stderr.Len() != 0 {
+				t.Fatalf("stderr = %q, want empty", stderr.String())
+			}
+			if tt.wantStderr != "" && !strings.Contains(stderr.String(), tt.wantStderr) {
+				t.Fatalf("stderr = %q, want contains %q", stderr.String(), tt.wantStderr)
+			}
+			if tt.name == "corrupt CRL" {
+				if !strings.Contains(stderr.String(), "ca_crl.pem: no PEM block") {
+					t.Fatalf("stderr = %q, want CRL parse cause", stderr.String())
+				}
+				if _, err := os.Stat(filepath.Join(dir, "signed", tt.certname+".pem")); err != nil {
+					t.Fatalf("signed certificate removed after failed clean: %v", err)
+				}
+			}
+		})
 	}
 }
 

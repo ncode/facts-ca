@@ -309,6 +309,109 @@ func TestSubmitCSRPolicySignsOnlySamePendingCSR(t *testing.T) {
 	}
 }
 
+func TestCleanSerializesWithAutosignPolicy(t *testing.T) {
+	t.Run("clean wins", func(t *testing.T) {
+		coordDir := t.TempDir()
+		readyPath := filepath.Join(coordDir, "ready")
+		releasePath := filepath.Join(coordDir, "release")
+		t.Setenv("FACTS_CA_POLICY_READY_FILE", readyPath)
+		t.Setenv("FACTS_CA_POLICY_RELEASE_FILE", releasePath)
+		ca := mustInit(t, Options{
+			AutosignAll:              true,
+			AutosignPolicyExecutable: policyExecutable(t, "approve-after-release"),
+			AutosignPolicyTimeout:    5 * time.Second,
+		})
+		before, err := ca.CRL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		type submitResult struct {
+			signed bool
+			err    error
+		}
+		result := make(chan submitResult, 1)
+		csr := csrFor(t, "race")
+		go func() {
+			signed, err := ca.SubmitCSR("race", csr)
+			result <- submitResult{signed: signed, err: err}
+		}()
+		t.Cleanup(func() { _ = os.WriteFile(releasePath, nil, 0o644) })
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(readyPath); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-result:
+				t.Fatalf("SubmitCSR returned before policy release: %+v", got)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("policy helper did not become ready")
+			}
+			runtime.Gosched()
+		}
+		if _, err := ca.GetCSR("race"); err != nil {
+			t.Fatalf("GetCSR while policy is paused: %v", err)
+		}
+		if err := ca.Clean("race"); err != nil {
+			t.Fatalf("Clean while policy is paused: %v", err)
+		}
+		if err := os.WriteFile(releasePath, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-result:
+			if got.err != nil || got.signed {
+				t.Fatalf("SubmitCSR after Clean = %+v, want unsigned nil", got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("SubmitCSR did not return after policy release")
+		}
+		if _, err := ca.GetCSR("race"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetCSR after Clean = %v, want ErrNotFound", err)
+		}
+		if _, err := ca.GetCert("race"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetCert after Clean = %v, want ErrNotFound", err)
+		}
+		after, err := ca.CRL()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("clean-wins policy outcome rewrote the CRL")
+		}
+	})
+
+	t.Run("policy signs before clean", func(t *testing.T) {
+		ca := mustInit(t, Options{
+			AutosignAll:              true,
+			AutosignPolicyExecutable: policyExecutable(t, "approve"),
+			AutosignPolicyTimeout:    5 * time.Second,
+		})
+		signed, err := ca.SubmitCSR("race", csrFor(t, "race"))
+		if err != nil || !signed {
+			t.Fatalf("SubmitCSR = %v, %v; want signed", signed, err)
+		}
+		serial := mustCert(t, ca, "race").SerialNumber
+		if err := ca.Clean("race"); err != nil {
+			t.Fatalf("Clean after policy signing: %v", err)
+		}
+		if _, err := ca.GetCSR("race"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetCSR after Clean = %v, want ErrNotFound", err)
+		}
+		if _, err := ca.GetCert("race"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetCert after Clean = %v, want ErrNotFound", err)
+		}
+		if got := revocationCount(t, ca, serial); got != 1 {
+			t.Fatalf("signed certificate was deleted with %d matching CRL entries, want 1", got)
+		}
+	})
+}
+
 func parsedCSR(t *testing.T, name string, sans []string, exts []pkix.Extension) *x509.CertificateRequest {
 	t.Helper()
 	csr, err := pki.DecodeCSR(csrPEMWithSANsAndExtensions(t, name, sans, exts))
@@ -361,6 +464,18 @@ func runPolicyTestHelper(mode string) {
 		os.Exit(0)
 	case "approve":
 		os.Exit(0)
+	case "approve-after-release":
+		if err := os.WriteFile(os.Getenv("FACTS_CA_POLICY_READY_FILE"), nil, 0o644); err != nil {
+			os.Exit(2)
+		}
+		for {
+			if _, err := os.Stat(os.Getenv("FACTS_CA_POLICY_RELEASE_FILE")); err == nil {
+				os.Exit(0)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				os.Exit(2)
+			}
+			runtime.Gosched()
+		}
 	case "deny":
 		os.Exit(1)
 	case "stdout-approve-deny":

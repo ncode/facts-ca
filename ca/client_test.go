@@ -141,6 +141,32 @@ func TestClientDeleteOperations(t *testing.T) {
 	}
 }
 
+func TestClientCleanResponseCodes(t *testing.T) {
+	tests := []struct {
+		code    int
+		wantErr string
+	}{
+		{http.StatusOK, ""},
+		{http.StatusNoContent, ""},
+		{http.StatusNotFound, "server returned 404"},
+		{http.StatusInternalServerError, "server returned 500"},
+	}
+	for _, tt := range tests {
+		t.Run(http.StatusText(tt.code), func(t *testing.T) {
+			hc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return clientTestResponse(tt.code, "ignored"), nil
+			})}
+			err := NewClient("https://ca.example.com", hc).Clean(t.Context(), "node")
+			if tt.wantErr == "" && err != nil {
+				t.Fatalf("Clean: %v", err)
+			}
+			if tt.wantErr != "" && (err == nil || err.Error() != tt.wantErr) {
+				t.Fatalf("Clean error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestClientAdminOperationsThroughHandler(t *testing.T) {
 	ca := newTestCA(t, Options{})
 	if code := submit(t, ca, "pending.node", csrPEM(t, "pending.node", nil)); code != http.StatusOK {

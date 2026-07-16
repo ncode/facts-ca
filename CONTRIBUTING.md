@@ -7,7 +7,7 @@ work on it.
 
 ## Development setup
 
-facts-ca needs Go 1.26+ (the module targets `go 1.26.4`). Build and test with
+facts-ca needs Go 1.26.5+ (the module targets `go 1.26.5`). Build and test with
 the Go toolchain:
 
 ```sh
